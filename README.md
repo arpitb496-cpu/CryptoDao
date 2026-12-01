@@ -157,4 +157,4 @@ CryptoDao uses Prisma with PostgreSQL (e.g. Neon serverless).
 ## 7. Security Hardening & Observability Status
 - **Error Monitoring**: PII scrubber implemented; error monitoring is NOT active yet (no Sentry.init).
 - **Content Security Policy (CSP)**: Report-Only, includes 'unsafe-eval'/'unsafe-inline'; not yet enforcing.
-- **Dependency Hygiene**: Next.js and its ESLint configuration were updated to 16.4.6 for submission preparation. The full `npm audit` on 24 November 2026 still reported 24 high and 9 moderate findings across the dependency tree, with no critical findings. These remaining advisories need dependency-by-dependency review; this is not a claim that the application is independently audited or ready for mainnet.
+- **Dependency Hygiene**: Next.js and its ESLint configuration were updated to 16.4.6 for submission preparation. The full `npm audit` on 24 November 2026 still reported 24 high and 9 moderate findings across the dependency tree, with no critical findings. These remaining advisories need dependency-by-dependency review; this does not mean the application has had an independent security review or is ready for mainnet.
