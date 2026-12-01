@@ -45,18 +45,35 @@ export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
   maximumScale: 5,
+  themeColor: "#FDF9F5",
 };
 
 const isDemoInviteMode = process.env.DEMO_INVITE_MODE === "true";
+const appUrl =
+  process.env.NEXT_PUBLIC_APP_URL?.trim() ||
+  process.env.APP_BASE_URL?.trim() ||
+  "http://localhost:3000";
 
 export const metadata: Metadata = {
-  metadataBase: new URL(process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000"),
+  metadataBase: new URL(appUrl),
   title: `${BRANDING.name} | Non-Custodial Stablecoin Invoicing`,
   description: BRANDING.description,
   keywords: ["USDC invoicing", "Avalanche Fuji", "non-custodial payments", "crypto invoices India", "stablecoin payment link"],
   authors: [{ name: "CryptoDao Contributors" }],
   alternates: {
     canonical: "/",
+  },
+  icons: {
+    icon: [
+      { url: "/favicon.ico", sizes: "any" },
+      { url: "/brand/logo-mark.svg", type: "image/svg+xml" },
+      { url: "/brand/icon-192.png", sizes: "192x192", type: "image/png" },
+      { url: "/brand/icon-512.png", sizes: "512x512", type: "image/png" },
+    ],
+    shortcut: ["/favicon.ico"],
+    apple: [
+      { url: "/brand/apple-touch-icon.png", sizes: "180x180", type: "image/png" },
+    ],
   },
   openGraph: {
     title: `${BRANDING.name} | Non-Custodial Stablecoin Invoicing`,
@@ -65,11 +82,20 @@ export const metadata: Metadata = {
     siteName: "CryptoDao",
     locale: "en_US",
     type: "website",
+    images: [
+      {
+        url: "/brand/og-image.png",
+        width: 1200,
+        height: 630,
+        alt: "CryptoDao — USDC Invoicing",
+      },
+    ],
   },
   twitter: {
-    card: "summary",
+    card: "summary_large_image",
     title: `${BRANDING.name} | Non-Custodial Stablecoin Invoicing`,
     description: BRANDING.description,
+    images: ["/brand/og-image.png"],
   },
   robots: isDemoInviteMode
     ? {

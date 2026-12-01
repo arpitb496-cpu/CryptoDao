@@ -5,7 +5,8 @@ import Link from "next/link";
 import { useI18n } from "@/lib/i18n";
 import { formatUsdc } from "@/lib/currency";
 import { LanguageToggle } from "@/components/common/LanguageToggle";
-import { ArrowRight, Plus, Check } from "lucide-react";
+import { BrandLogo } from "@/components/common/BrandLogo";
+import { ArrowRight, Plus } from "lucide-react";
 
 interface InvoiceSummary {
   id: string;
@@ -103,9 +104,7 @@ export default function DashboardPage() {
     <div className="space-y-8">
       {/* Mobile Header Row (hidden on desktop) */}
       <div className="lg:hidden flex items-center gap-2">
-        <div className="w-9 h-9 rounded-[12px] bg-[#0a0a0a] flex items-center justify-center shrink-0 text-[#fffaf0]">
-          <Check className="w-4 h-4 stroke-[2.5]" />
-        </div>
+        <BrandLogo size={32} className="w-8 h-8 shrink-0 object-contain" />
         <div className="font-medium text-lg flex-1 min-w-0 tracking-[-0.03em] text-[#0a0a0a]">
           CryptoDao
         </div>

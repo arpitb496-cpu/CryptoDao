@@ -8,9 +8,10 @@ import { useI18n } from "@/lib/i18n";
 import { Web3Provider } from "@/components/providers/Web3Provider";
 import { WrongNetworkBanner } from "@/components/layout/WrongNetworkBanner";
 import { ConnectButton } from "@rainbow-me/rainbowkit";
-import { ShieldAlert, LogIn, Loader2, Check } from "lucide-react";
+import { ShieldAlert, LogIn, Loader2 } from "lucide-react";
 
 import { LanguageToggle } from "@/components/common/LanguageToggle";
+import { BrandLogo } from "@/components/common/BrandLogo";
 import { isProtectedRoute } from "@/lib/auth/routes";
 
 function AppLayoutContent({ children }: { children: React.ReactNode }) {
@@ -122,9 +123,11 @@ function AppLayoutContent({ children }: { children: React.ReactNode }) {
         <header className="nyc-site-header pointer-events-auto mx-auto max-w-[1280px] h-[62px] flex items-center justify-between gap-4 pl-[18px] pr-[10px]">
           <div className="flex items-center gap-6">
             <Link href="/app" className="flex items-center gap-2.5 shrink-0">
-              <div className="w-[38px] h-[38px] rounded-[12px] bg-[#0a0a0a] flex items-center justify-center shrink-0 text-[#fffaf0]">
-                <Check className="w-4 h-4 stroke-[2.5]" />
-              </div>
+              <BrandLogo
+                size={36}
+                priority
+                className="w-8 h-8 sm:w-9 sm:h-9 shrink-0 object-contain"
+              />
               <span className="font-medium text-[17.5px] text-[#0a0a0a] tracking-[-0.035em]">
                 CryptoDao
               </span>

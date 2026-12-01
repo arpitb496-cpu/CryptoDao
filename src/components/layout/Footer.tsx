@@ -6,7 +6,8 @@ import { usePathname } from "next/navigation";
 import { BRANDING } from "@/config/branding";
 import { CURRENT_NETWORK, isConfiguredAddress } from "@/config/network";
 import { useI18n } from "@/lib/i18n";
-import { Receipt, ExternalLink, Shield } from "lucide-react";
+import { BrandLogo } from "@/components/common/BrandLogo";
+import { ExternalLink, Shield } from "lucide-react";
 
 export function Footer() {
   const pathname = usePathname();
@@ -26,9 +27,7 @@ export function Footer() {
               href="/"
               className="inline-flex items-center gap-3 text-xl font-display font-medium tracking-[-0.03em] text-[#0a0a0a]"
             >
-              <span className="w-9 h-9 rounded-xl border border-[#e5e5e5] bg-white flex items-center justify-center shrink-0">
-                <Receipt className="w-4 h-4 text-[#0a0a0a]" />
-              </span>
+              <BrandLogo size={36} className="w-8 h-8 sm:w-9 sm:h-9 shrink-0 object-contain" />
               <span>{BRANDING.name}</span>
               <span className="px-2.5 py-0.5 rounded-full bg-[#f5f0e0] border border-[#e5e5e5] text-[11px] font-medium text-[#3a3a3a]">
                 {CURRENT_NETWORK.name}

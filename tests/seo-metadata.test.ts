@@ -73,17 +73,28 @@ describe("SEO Metadata & Routing Standards", () => {
     }
   });
 
-  it("verifies Open Graph and Twitter tags are text-only (no external images)", () => {
+  it("verifies Open Graph and Twitter images avoid external tracker URLs and configure /brand/og-image.png on root", () => {
     for (const { route, metadata } of ROUTE_METADATA_MAP) {
       expect(metadata.openGraph, `Open Graph metadata missing for ${route}`).toBeDefined();
       expect(metadata.twitter, `Twitter metadata missing for ${route}`).toBeDefined();
 
-      // Verify text-only: images should not reference external tracker URLs
       const ogImages = (metadata.openGraph as Record<string, unknown>)?.images;
       const twImages = (metadata.twitter as Record<string, unknown>)?.images;
 
-      expect(ogImages, `OG images must be undefined (text-only) for ${route}`).toBeUndefined();
-      expect(twImages, `Twitter images must be undefined (text-only) for ${route}`).toBeUndefined();
+      if (route === "/") {
+        expect(ogImages).toEqual([
+          {
+            url: "/brand/og-image.png",
+            width: 1200,
+            height: 630,
+            alt: "CryptoDao — USDC Invoicing",
+          },
+        ]);
+        expect(twImages).toEqual(["/brand/og-image.png"]);
+      } else {
+        expect(ogImages, `OG images must be undefined (text-only) for ${route}`).toBeUndefined();
+        expect(twImages, `Twitter images must be undefined (text-only) for ${route}`).toBeUndefined();
+      }
     }
   });
 

@@ -1,3 +1,5 @@
+import fs from "fs";
+import path from "path";
 import QRCode from "qrcode";
 import { formatUsdc } from "@/lib/currency";
 import { INDICATIVE_USD_TO_INR_RATE } from "@/config/constants";
@@ -9,6 +11,30 @@ import {
   NOTO_SANS_DEVANAGARI_REGULAR_BASE64,
   NOTO_SANS_DEVANAGARI_BOLD_BASE64,
 } from "./font-data";
+
+const BRAND_LOGO_SVG_FALLBACK =
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 242 246" width="242" height="246"><rect x="2.75" y="2.75" width="236.5" height="240.5" rx="58" fill="none" stroke="#E1CFBA" stroke-width="5.5"/><polygon points="94,69 59,104 56,111 56,151.5 59,159.5 76,178 88,184 92,185 157.5,185 182,157.5 183,154 181.5,153 95,153 91,151 86,143.5 86,119 87,117 104,100 117.5,99 143,71.5 144,67 100,67" fill="#181616"/><polygon points="130,99 173.5,99 200,67 157,67" fill="#D46741"/></svg>';
+
+let cachedBrandLogoDataUri: string | null = null;
+
+/**
+ * Loads public/brand/logo-mark.svg as a self-contained base64 data URI
+ * so headless Chromium renders the mark with zero network requests.
+ */
+function getBrandLogoDataUri(): string {
+  if (cachedBrandLogoDataUri) return cachedBrandLogoDataUri;
+  let svgContent = BRAND_LOGO_SVG_FALLBACK;
+  try {
+    const logoPath = path.join(process.cwd(), "public", "brand", "logo-mark.svg");
+    if (fs.existsSync(logoPath)) {
+      svgContent = fs.readFileSync(logoPath, "utf8");
+    }
+  } catch {
+    // Fall back to embedded vector mark when filesystem path is unavailable
+  }
+  cachedBrandLogoDataUri = `data:image/svg+xml;base64,${Buffer.from(svgContent, "utf8").toString("base64")}`;
+  return cachedBrandLogoDataUri;
+}
 
 export interface InvoicePdfData {
   invoiceNumber: string;
@@ -79,6 +105,7 @@ export async function buildInvoiceHtml(data: InvoicePdfData): Promise<string> {
   const baseUrl = getAppBaseUrl();
   const payUrl = `${baseUrl}/pay/${encodeURIComponent(data.publicId)}`;
   const qrDataUrl = await QRCode.toDataURL(payUrl, { width: 140, margin: 1 });
+  const brandLogoDataUri = getBrandLogoDataUri();
 
   const totalUsdcFormatted = formatUsdc(data.amountUsdc);
   const approxInr = (
@@ -140,11 +167,24 @@ export async function buildInvoiceHtml(data: InvoicePdfData): Promise<string> {
       padding-bottom: 24px;
       border-bottom: 1px solid #E2E8F0;
     }
+    .brand-row {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .brand-logo {
+      width: 40px;
+      height: 40px;
+      object-fit: contain;
+      flex-shrink: 0;
+      display: block;
+    }
     .brand-title {
       font-size: 24px;
       font-weight: 700;
       color: #0D9488;
       letter-spacing: -0.5px;
+      line-height: 1.1;
     }
     .brand-subtitle {
       font-size: 11px;
@@ -318,9 +358,12 @@ export async function buildInvoiceHtml(data: InvoicePdfData): Promise<string> {
   </div>
 
   <div class="header">
-    <div>
-      <div class="brand-title">CRYPTODAO</div>
-      <div class="brand-subtitle">Non-Custodial Stablecoin Invoicing | Avalanche Fuji Testnet</div>
+    <div class="brand-row">
+      <img src="${brandLogoDataUri}" alt="CryptoDao" width="40" height="40" class="brand-logo" />
+      <div>
+        <div class="brand-title">CRYPTODAO</div>
+        <div class="brand-subtitle">Non-Custodial Stablecoin Invoicing | Avalanche Fuji Testnet</div>
+      </div>
     </div>
     <div class="meta-box">
       <div class="invoice-num">${escapeHtml(data.invoiceNumber)}</div>
@@ -465,6 +508,7 @@ export interface ReceiptPdfData {
 export async function buildReceiptHtml(data: ReceiptPdfData): Promise<string> {
   const fontRegular = NOTO_SANS_DEVANAGARI_REGULAR_BASE64;
   const fontBold = NOTO_SANS_DEVANAGARI_BOLD_BASE64;
+  const brandLogoDataUri = getBrandLogoDataUri();
 
   const totalPaidFormatted = formatUsdc(data.totalPaidAmountUsdc);
   const totalPaidInr = (
@@ -536,11 +580,24 @@ export async function buildReceiptHtml(data: ReceiptPdfData): Promise<string> {
       padding-bottom: 20px;
       margin-bottom: 24px;
     }
+    .brand-row {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .brand-logo {
+      width: 40px;
+      height: 40px;
+      object-fit: contain;
+      flex-shrink: 0;
+      display: block;
+    }
     .brand {
       font-size: 24px;
       font-weight: bold;
       color: #0f172a;
       letter-spacing: -0.5px;
+      line-height: 1.1;
     }
     .brand-sub {
       font-size: 11px;
@@ -698,9 +755,12 @@ export async function buildReceiptHtml(data: ReceiptPdfData): Promise<string> {
   </div>
 
   <div class="header">
-    <div>
-      <div class="brand">CryptoDao</div>
-      <div class="brand-sub">PAYMENT RECEIPT (TESTNET) / भुगतान रसीद (टेस्टनेट)</div>
+    <div class="brand-row">
+      <img src="${brandLogoDataUri}" alt="CryptoDao" width="40" height="40" class="brand-logo" />
+      <div>
+        <div class="brand">CryptoDao</div>
+        <div class="brand-sub">PAYMENT RECEIPT (TESTNET) / भुगतान रसीद (टेस्टनेट)</div>
+      </div>
     </div>
     <div class="receipt-badge">
       <div class="receipt-title">RECEIPT</div>

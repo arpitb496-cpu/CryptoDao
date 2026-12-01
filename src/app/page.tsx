@@ -6,6 +6,7 @@ import { useI18n } from "@/lib/i18n";
 import { CURRENT_NETWORK, isConfiguredAddress } from "@/config/network";
 import { useInrRate } from "@/hooks/useInrRate";
 import { formatInrReferenceLabel } from "@/lib/rate";
+import { BrandLogo } from "@/components/common/BrandLogo";
 import {
   ArrowRight,
   Receipt,
@@ -217,9 +218,9 @@ export default function HomePage() {
                       </div>
                     </div>
 
-                    <div className="flex flex-col items-center gap-1 bg-white/90 border border-[#e5e5e5] rounded-[14px] px-3 py-2 shadow-sm">
-                      <Receipt className="w-5 h-5 text-[#0a0a0a]" />
-                      <span className="text-[10px] font-medium text-[#0a0a0a]">
+                    <div className="flex flex-col items-center gap-1.5 bg-[#fffaf0]/95 border border-[#e5e5e5] rounded-[14px] px-3 py-2.5 shadow-sm">
+                      <BrandLogo size={32} className="w-8 h-8 object-contain shrink-0" />
+                      <span className="text-[11px] font-medium text-[#0a0a0a] tracking-[-0.02em]">
                         CryptoDao
                       </span>
                     </div>

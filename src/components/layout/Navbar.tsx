@@ -6,7 +6,8 @@ import { usePathname } from "next/navigation";
 import { BRANDING } from "@/config/branding";
 import { useI18n } from "@/lib/i18n";
 import { LanguageToggle } from "@/components/common/LanguageToggle";
-import { Receipt, Menu, X } from "lucide-react";
+import { BrandLogo } from "@/components/common/BrandLogo";
+import { Menu, X } from "lucide-react";
 
 export function Navbar() {
   const pathname = usePathname();
@@ -45,9 +46,11 @@ export function Navbar() {
           aria-label={`${BRANDING.name} home`}
           className="flex items-center gap-2.5 shrink-0 py-1 group mr-auto"
         >
-          <span className="w-[34px] h-[34px] sm:w-[38px] sm:h-[38px] rounded-[12px] bg-white border border-[#e5e5e5] flex items-center justify-center shrink-0 transition-transform duration-200 group-hover:scale-[1.04]">
-            <Receipt className="w-4 h-4 sm:w-[18px] sm:h-[18px] text-[#0a0a0a]" />
-          </span>
+          <BrandLogo
+            size={36}
+            priority
+            className="w-8 h-8 sm:w-9 sm:h-9 shrink-0 object-contain transition-transform duration-200 group-hover:scale-[1.04]"
+          />
           <span className="text-[16px] sm:text-[17.5px] font-medium tracking-[-0.035em] text-[#0a0a0a] whitespace-nowrap">
             {BRANDING.name}
           </span>
