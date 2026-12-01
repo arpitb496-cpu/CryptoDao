@@ -97,7 +97,7 @@ describe("Phase 4: Route-Level Authorization & IDOR Tests", () => {
   });
 
   describe("DELETE /api/invoices/[id] (Delete Invoice)", () => {
-    it("returns 403 Forbidden when Merchant A tries to delete Merchant B's invoice", async () => {
+    it("returns 404 Not Found when Merchant A tries to delete Merchant B's invoice", async () => {
       vi.mocked(prisma.invoice.findUnique).mockResolvedValue(invoiceOwnedByB as any);
 
       const req = new NextRequest("http://localhost:3000/api/invoices/inv_bob_secret_42", {
@@ -105,9 +105,9 @@ describe("Phase 4: Route-Level Authorization & IDOR Tests", () => {
       });
       const res = await deleteInvoice(req, { params: Promise.resolve({ id: "inv_bob_secret_42" }) });
 
-      expect(res.status).toBe(403);
+      expect(res.status).toBe(404);
       const data = await res.json();
-      expect(data.error).toContain("Access denied");
+      expect(data.error).toContain("Invoice not found");
       // Ensure no delete occurred
       expect(prisma.invoice.delete).not.toHaveBeenCalled();
     });

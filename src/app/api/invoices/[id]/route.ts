@@ -3,6 +3,8 @@ import { getServerSession } from "@/lib/auth/session";
 import { requireAuthenticatedMerchant, assertInvoiceOwnership } from "@/lib/auth/authorization";
 import { prisma } from "@/lib/db";
 import { evaluateInvoiceStatus } from "@/lib/invoice-utils";
+import { evaluateInvoiceDeletePolicy } from "@/lib/invoice-delete";
+import { CURRENT_NETWORK } from "@/config/network";
 import { InvoiceStatus } from "@prisma/client";
 import { verifyRequestOrigin } from "@/lib/auth/csrf";
 import { checkRateLimit } from "@/lib/rate-limit";
@@ -207,7 +209,16 @@ export async function DELETE(
     }
 
     const session = await getServerSession();
+    if (!session?.merchantId) {
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
     const { merchantId } = requireAuthenticatedMerchant(session);
+
+    const rl = await checkRateLimit(`invoice-delete:${merchantId}`, 30, 60_000);
+    if (!rl.success) {
+      return NextResponse.json({ error: "Too many requests" }, { status: 429 });
+    }
+
     const { id } = await context.params;
 
     const existing = await prisma.invoice.findUnique({
@@ -217,17 +228,21 @@ export async function DELETE(
       },
     });
 
-    if (!existing) {
+    if (!existing || existing.merchantId !== merchantId) {
       return NextResponse.json({ error: "Invoice not found" }, { status: 404 });
     }
 
-    // IDOR Protection: Strictly enforce merchant ownership
-    assertInvoiceOwnership(existing, merchantId);
+    const deletePolicy = evaluateInvoiceDeletePolicy({
+      status: existing.status,
+      dueDate: existing.dueDate,
+      paymentEventCount: existing._count.paymentEvents,
+      isTestnet: CURRENT_NETWORK.isTestnet,
+    });
 
-    if (existing.status === InvoiceStatus.PAID || existing._count.paymentEvents > 0) {
+    if (!deletePolicy.canDelete) {
       return NextResponse.json(
-        { error: "Cannot delete an invoice that has recorded on-chain payments" },
-        { status: 400 }
+        { error: deletePolicy.reason ?? "Cannot delete this invoice on mainnet" },
+        { status: 409 }
       );
     }
 
@@ -236,8 +251,21 @@ export async function DELETE(
         data: {
           merchantId,
           action: "INVOICE_DELETED",
-          details: JSON.stringify({ id, invoiceNumber: existing.invoiceNumber }),
+          details: JSON.stringify({
+            id,
+            invoiceNumber: existing.invoiceNumber,
+            status: existing.status,
+            paymentEventCount: existing._count.paymentEvents,
+          }),
         },
+      });
+
+      await tx.paymentEvent.deleteMany({
+        where: { invoiceId: id },
+      });
+
+      await tx.invoiceItem.deleteMany({
+        where: { invoiceId: id },
       });
 
       await tx.invoice.delete({

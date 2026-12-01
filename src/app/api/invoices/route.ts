@@ -11,6 +11,8 @@ import {
 } from "@/lib/invoice-utils";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { verifyRequestOrigin } from "@/lib/auth/csrf";
+import { CURRENT_NETWORK } from "@/config/network";
+import { evaluateInvoiceDeletePolicy } from "@/lib/invoice-delete";
 import { InvoiceStatus, type Invoice, type InvoiceItem } from "@prisma/client";
 
 export const dynamic = "force-dynamic";
@@ -69,16 +71,27 @@ export async function GET(req: NextRequest) {
       prisma.invoice.count({ where: whereClause }),
     ]);
 
-    const formattedInvoices = invoices.map((inv) => ({
-      ...inv,
-      status: evaluateInvoiceStatus(inv.status, inv.dueDate),
-      amountUsdc: inv.amountUsdc.toString(),
-      paidAmountUsdc: inv.paidAmountUsdc.toString(),
-      items: inv.items.map((it) => ({
-        ...it,
-        unitAmountUsdc: it.unitAmountUsdc.toString(),
-      })),
-    }));
+    const formattedInvoices = invoices.map((inv) => {
+      const effectiveStatus = evaluateInvoiceStatus(inv.status, inv.dueDate);
+      const deletePolicy = evaluateInvoiceDeletePolicy({
+        status: effectiveStatus,
+        dueDate: inv.dueDate,
+        paymentEventCount: inv._count.paymentEvents,
+        isTestnet: CURRENT_NETWORK.isTestnet,
+      });
+      return {
+        ...inv,
+        status: effectiveStatus,
+        amountUsdc: inv.amountUsdc.toString(),
+        paidAmountUsdc: inv.paidAmountUsdc.toString(),
+        canDelete: deletePolicy.canDelete,
+        deleteWarning: deletePolicy.deleteWarning,
+        items: inv.items.map((it) => ({
+          ...it,
+          unitAmountUsdc: it.unitAmountUsdc.toString(),
+        })),
+      };
+    });
 
     return NextResponse.json({
       invoices: formattedInvoices,
