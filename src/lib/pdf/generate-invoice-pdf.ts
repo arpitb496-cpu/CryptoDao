@@ -2,7 +2,6 @@ import fs from "fs";
 import path from "path";
 import QRCode from "qrcode";
 import { formatUsdc } from "@/lib/currency";
-import { INDICATIVE_USD_TO_INR_RATE } from "@/config/constants";
 import { getAppBaseUrl } from "@/config/url";
 import { CURRENT_NETWORK } from "@/config/network";
 import { formatUnambiguousDate } from "@/lib/utils/date";
@@ -108,12 +107,6 @@ export async function buildInvoiceHtml(data: InvoicePdfData): Promise<string> {
   const brandLogoDataUri = getBrandLogoDataUri();
 
   const totalUsdcFormatted = formatUsdc(data.amountUsdc);
-  const approxInr = (
-    (Number(data.amountUsdc) / 1_000_000) *
-    INDICATIVE_USD_TO_INR_RATE
-  ).toLocaleString("en-IN", {
-    maximumFractionDigits: 2,
-  });
 
   const formattedDueDate = formatUnambiguousDate(data.dueDate, "en");
 
@@ -181,8 +174,8 @@ export async function buildInvoiceHtml(data: InvoicePdfData): Promise<string> {
     }
     .brand-title {
       font-size: 24px;
-      font-weight: 700;
-      color: #0D9488;
+      font-weight: bold;
+      color: #0F172A;
       letter-spacing: -0.5px;
       line-height: 1.1;
     }
@@ -283,11 +276,6 @@ export async function buildInvoiceHtml(data: InvoicePdfData): Promise<string> {
       font-weight: 700;
       color: #0D9488;
     }
-    .inr-ref {
-      font-size: 10px;
-      color: #64748B;
-      margin-top: 4px;
-    }
     .pay-card {
       margin-top: 32px;
       border: 1px solid #E2E8F0;
@@ -361,7 +349,7 @@ export async function buildInvoiceHtml(data: InvoicePdfData): Promise<string> {
     <div class="brand-row">
       <img src="${brandLogoDataUri}" alt="CryptoDao" width="40" height="40" class="brand-logo" />
       <div>
-        <div class="brand-title">CRYPTODAO</div>
+        <div class="brand-title">CryptoDao</div>
         <div class="brand-subtitle">Non-Custodial Stablecoin Invoicing | Avalanche Fuji Testnet</div>
       </div>
     </div>
@@ -415,7 +403,6 @@ export async function buildInvoiceHtml(data: InvoicePdfData): Promise<string> {
         <span class="total-grand-label">TOTAL DUE / कुल देय राशि</span>
         <span class="total-grand-amount">${totalUsdcFormatted} USDC</span>
       </div>
-      <div class="inr-ref">Illustrative demo rate (~₹${approxInr} INR, not a live rate)</div>
     </div>
   </div>
 
@@ -511,13 +498,6 @@ export async function buildReceiptHtml(data: ReceiptPdfData): Promise<string> {
   const brandLogoDataUri = getBrandLogoDataUri();
 
   const totalPaidFormatted = formatUsdc(data.totalPaidAmountUsdc);
-  const totalPaidInr = (
-    (Number(data.totalPaidAmountUsdc) / 1_000_000) *
-    INDICATIVE_USD_TO_INR_RATE
-  ).toLocaleString("en-IN", {
-    maximumFractionDigits: 2,
-    minimumFractionDigits: 2,
-  });
 
   const primaryTxHash = data.paymentEvents[0]?.txHash || "";
   const explorerTxUrl = primaryTxHash
@@ -722,12 +702,6 @@ export async function buildReceiptHtml(data: ReceiptPdfData): Promise<string> {
       font-weight: bold;
       color: #0f172a;
     }
-    .inr-equiv {
-      font-size: 11px;
-      color: #64748b;
-      text-align: right;
-      margin-top: 4px;
-    }
     .confirmed-seal {
       display: inline-block;
       padding: 6px 12px;
@@ -816,7 +790,6 @@ export async function buildReceiptHtml(data: ReceiptPdfData): Promise<string> {
       <span>Total Paid:</span>
       <span style="font-family: monospace; color: #059669;">${totalPaidFormatted} USDC</span>
     </div>
-    <div class="inr-equiv">Illustrative demo rate (~₹${totalPaidInr} INR, not a live rate)</div>
   </div>
 
   <div style="margin-top: 16px;">

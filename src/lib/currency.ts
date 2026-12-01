@@ -1,4 +1,4 @@
-import { INDICATIVE_USD_TO_INR_RATE, USDC_UNIT } from "@/config/constants";
+import { USDC_UNIT } from "@/config/constants";
 
 /**
  * Converts micro-USDC integer (6 decimals) into a clean decimal string (e.g. 1000000n -> "1.00").
@@ -38,18 +38,4 @@ export function parseUsdcToMicro(input: string | number): bigint {
   const fracPart = BigInt(paddedFrac);
 
   return wholePart * USDC_UNIT + fracPart;
-}
-
-/**
- * Calculates indicative INR estimate based on indicative demo conversion rate constant.
- */
-export function formatInrEstimate(microAmount: bigint | number | string): string {
-  const bigVal = BigInt(microAmount);
-  const usdcFloat = Number(bigVal) / Number(USDC_UNIT);
-  const inrValue = usdcFloat * INDICATIVE_USD_TO_INR_RATE;
-
-  return inrValue.toLocaleString("en-IN", {
-    maximumFractionDigits: 2,
-    minimumFractionDigits: 2,
-  });
 }
