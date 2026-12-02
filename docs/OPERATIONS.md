@@ -57,6 +57,9 @@
   - Looks up pending/sent invoices matching the on-chain `invoiceId`.
   - Verifies event parameters and marks invoices `PAID` if the user's browser dropped connection before sending the verification request.
   - Handles reorg safeguards by querying confirmed block heights.
+- **Redis Keep-Alive Cron (`/api/cron/redis-keepalive`)**:
+  - Writes and reads `"keepalive:last"` in Upstash Redis so the free database is not deleted after 14 days of inactivity.
+  - Runs once daily at 04:00 UTC (`0 4 * * *` in `vercel.json`) with `CRON_SECRET` Bearer authorization.
 
 ---
 

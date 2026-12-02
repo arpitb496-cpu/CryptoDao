@@ -31,15 +31,32 @@ if (process.env.NODE_ENV === "production") {
 
 // Cache ratelimiters by maxRequests and window duration
 const ratelimiterCache = new Map<string, Ratelimit>();
+let sharedRedisClient: Redis | null = null;
+let sharedRedisUrl: string | undefined;
+let sharedRedisToken: string | undefined;
+
+/**
+ * Returns the shared Upstash Redis client built from configured REST credentials.
+ */
+export function getUpstashRedisClient(): Redis {
+  const url = process.env.UPSTASH_REDIS_REST_URL?.trim();
+  const token = process.env.UPSTASH_REDIS_REST_TOKEN?.trim();
+  if (!url || url === "undefined" || !token || token === "undefined") {
+    throw new Error("Upstash Redis credentials are not configured.");
+  }
+  if (!sharedRedisClient || sharedRedisUrl !== url || sharedRedisToken !== token) {
+    sharedRedisClient = new Redis({ url, token });
+    sharedRedisUrl = url;
+    sharedRedisToken = token;
+  }
+  return sharedRedisClient;
+}
 
 function getUpstashLimiter(maxRequests: number, windowSeconds: number): Ratelimit {
   const cacheKey = `${maxRequests}_${windowSeconds}`;
   let limiter = ratelimiterCache.get(cacheKey);
   if (!limiter) {
-    const redis = new Redis({
-      url: process.env.UPSTASH_REDIS_REST_URL!,
-      token: process.env.UPSTASH_REDIS_REST_TOKEN!,
-    });
+    const redis = getUpstashRedisClient();
     limiter = new Ratelimit({
       redis,
       limiter: Ratelimit.slidingWindow(maxRequests, `${windowSeconds} s`),
