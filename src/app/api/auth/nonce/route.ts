@@ -2,13 +2,14 @@ import { type NextRequest, NextResponse } from "next/server";
 import { generateNonce } from "siwe";
 import { getServerSession } from "@/lib/auth/session";
 import { checkRateLimit } from "@/lib/rate-limit";
+import { getAuthClientIp } from "@/lib/auth/request-ip";
 
 export const dynamic = "force-dynamic";
 
 export async function GET(req: NextRequest) {
   try {
-    const ip = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "anonymous";
-    const rl = await checkRateLimit(`auth_nonce_${ip}`, 30, 60);
+    const ip = getAuthClientIp(req);
+    const rl = await checkRateLimit(`auth_nonce_${ip}`, 20, 60);
     if (!rl.success) {
       return NextResponse.json(
         { error: "Too many nonce requests. Please wait." },
