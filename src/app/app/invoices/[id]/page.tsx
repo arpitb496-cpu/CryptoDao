@@ -218,6 +218,10 @@ export default function InvoiceDetailPage({
   const origin = typeof window !== "undefined" ? window.location.origin : "";
   const payUrl = `${origin}/pay/${invoice.publicId}`;
   const totalMicro = BigInt(invoice.amountUsdc);
+  const hasPaidAmount =
+    invoice.paidAmountUsdc !== undefined && invoice.paidAmountUsdc !== null;
+  const paidMicro = hasPaidAmount ? BigInt(invoice.paidAmountUsdc) : 0n;
+  const remainingMicro = totalMicro > paidMicro ? totalMicro - paidMicro : 0n;
   const approxInr =
     inrRate !== null
       ? (Number(invoice.amountUsdc) / 1_000_000 * inrRate).toLocaleString("en-IN", {
@@ -551,6 +555,25 @@ export default function InvoiceDetailPage({
                 {approxInr !== null && inrRate !== null && inrAsOf !== null && (
                   <div className="text-xs text-[#6a6a6a] mt-0.5">
                     ~₹{approxInr} INR ({formatInrReferenceLabel(inrRate, inrAsOf, lang)})
+                  </div>
+                )}
+                {invoice.status === "PARTIALLY_PAID" && hasPaidAmount && (
+                  <div
+                    className="mt-2 pt-2 border-t border-[#e5e5e5] space-y-0.5 text-xs"
+                    data-testid="merchant-partial-summary"
+                  >
+                    <div className="flex sm:justify-end gap-2">
+                      <span className="text-[#6a6a6a]">{t("invoiceDetail.paidSoFar")}:</span>
+                      <span className="font-mono font-medium text-[#173f32]">
+                        {formatUsdc(paidMicro)} USDC
+                      </span>
+                    </div>
+                    <div className="flex sm:justify-end gap-2">
+                      <span className="text-[#6a6a6a]">{t("invoiceDetail.remaining")}:</span>
+                      <span className="font-mono font-semibold text-[#0a0a0a]">
+                        {formatUsdc(remainingMicro)} USDC
+                      </span>
+                    </div>
                   </div>
                 )}
               </div>

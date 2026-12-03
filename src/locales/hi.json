@@ -132,6 +132,8 @@
     "preparingReceipt": "रसीद तैयार हो रही है...",
     "downloadFailed": "डाउनलोड विफल रहा। कृपया पुन: प्रयास करें।",
     "overpaid": "अधिक भुगतान",
+    "paidSoFar": "अब तक भुगतान",
+    "remaining": "शेष राशि",
     "colConfirmed": "पुष्टि की गई",
     "colPayer": "भुगतानकर्ता का पता",
     "colAmount": "राशि",
@@ -180,6 +182,24 @@
   "pay": {
     "downloadReceipt": "रसीद डाउनलोड करें (PDF)",
     "downloadingReceipt": "रसीद तैयार हो रही है...",
-    "downloadReceiptFailed": "रसीद डाउनलोड नहीं हो सकी, कृपया पुनः प्रयास करें"
+    "downloadReceiptFailed": "रसीद डाउनलोड नहीं हो सकी, कृपया पुनः प्रयास करें",
+    "invoiceTotal": "चालान की कुल राशि",
+    "paidSoFar": "अब तक भुगतान",
+    "remaining": "शेष राशि",
+    "payAmountLabel": "भुगतान राशि (USDC)",
+    "fullRemaining": "शेष पूर्ण राशि",
+    "halfPercent": "50%",
+    "partialPaymentConfirmed": "Avalanche Fuji पर आंशिक भुगतान की पुष्टि हो चुकी है।",
+    "paymentReceivedRemaining": "भुगतान प्राप्त हुआ, शेष {amount} USDC",
+    "errEmpty": "USDC में भुगतान राशि दर्ज करें।",
+    "errInvalidDecimals": "अधिकतम 6 दशमलव स्थानों का उपयोग करें (जैसे 1.25)।",
+    "errInvalidFormat": "मान्य सकारात्मक USDC राशि दर्ज करें (अधिकतम 6 दशमलव तक)।",
+    "errZero": "राशि 0 USDC से अधिक होनी चाहिए।",
+    "errBelowMinimum": "न्यूनतम भुगतान {amount} USDC है।",
+    "errExceedsRemaining": "राशि शेष {amount} USDC से अधिक नहीं हो सकती।",
+    "errExceedsBalance": "राशि आपके वॉलेट शेष ({amount} USDC) से अधिक है।",
+    "errStaleRemaining": "शेष राशि अपडेट होकर {amount} USDC हो गई है। कृपया अपनी राशि बदलें और पुनः प्रयास करें।",
+    "errInvoiceNotPayable": "यह चालान अब भुगतान योग्य नहीं है ({status})।",
+    "errRefreshFailed": "नवीनतम चालान स्थिति की जांच नहीं हो सकी। कृपया रीफ़्रेश करें और पुनः प्रयास करें।"
   }
 }

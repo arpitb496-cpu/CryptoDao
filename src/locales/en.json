@@ -132,6 +132,8 @@
     "preparingReceipt": "Preparing receipt...",
     "downloadFailed": "Download failed. Please try again.",
     "overpaid": "Overpaid",
+    "paidSoFar": "Paid so far",
+    "remaining": "Remaining",
     "colConfirmed": "Confirmed",
     "colPayer": "Payer Address",
     "colAmount": "Amount",
@@ -180,6 +182,24 @@
   "pay": {
     "downloadReceipt": "Download receipt (PDF)",
     "downloadingReceipt": "Preparing receipt...",
-    "downloadReceiptFailed": "Could not download receipt, please try again"
+    "downloadReceiptFailed": "Could not download receipt, please try again",
+    "invoiceTotal": "Invoice total",
+    "paidSoFar": "Paid so far",
+    "remaining": "Remaining",
+    "payAmountLabel": "Pay amount (USDC)",
+    "fullRemaining": "Full remaining",
+    "halfPercent": "50%",
+    "partialPaymentConfirmed": "Partial payment confirmed on Avalanche Fuji.",
+    "paymentReceivedRemaining": "Payment received, remaining {amount} USDC",
+    "errEmpty": "Enter a payment amount in USDC.",
+    "errInvalidDecimals": "Use at most 6 decimal places (e.g. 1.25).",
+    "errInvalidFormat": "Enter a valid positive USDC amount (up to 6 decimals).",
+    "errZero": "Amount must be greater than 0 USDC.",
+    "errBelowMinimum": "Minimum payment is {amount} USDC.",
+    "errExceedsRemaining": "Amount cannot exceed the remaining {amount} USDC.",
+    "errExceedsBalance": "Amount exceeds your wallet balance ({amount} USDC).",
+    "errStaleRemaining": "Remaining balance updated to {amount} USDC. Please adjust your amount and try again.",
+    "errInvoiceNotPayable": "This invoice is no longer payable ({status}).",
+    "errRefreshFailed": "Could not confirm latest invoice status. Please refresh and try again."
   }
 }

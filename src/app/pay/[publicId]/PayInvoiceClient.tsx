@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useAccount, useSwitchChain, useReadContract, useWriteContract, usePublicClient } from "wagmi";
@@ -9,6 +9,17 @@ import { ERC20_ABI, PAYMENT_ROUTER_ABI } from "@/config/contracts";
 import { avalancheFuji } from "viem/chains";
 import { Loader2, Download } from "lucide-react";
 import { isConfiguredAddress } from "@/config/network";
+import { formatExactMicroUsdcDisplay, formatMicroUsdcForInput } from "@/lib/currency";
+import {
+  computeHalfRemainingMicro,
+  derivePayViewModel,
+  evaluatePollInvoiceConfirmation,
+  evaluatePreSubmitFreshness,
+  evaluateReportConfirmation,
+  executePayApprovalAndTransfer,
+  formatPartialAmountErrorMessage,
+  isInvoiceCompletedStatus,
+} from "@/lib/pay/partial-payment";
 import en from "@/locales/en.json";
 import hi from "@/locales/hi.json";
 
@@ -79,6 +90,14 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [downloadingReceipt, setDownloadingReceipt] = useState(false);
   const [receiptError, setReceiptError] = useState<string | null>(null);
+  const [payAmountInput, setPayAmountInput] = useState<string>("");
+  const [partialConfirmationNotice, setPartialConfirmationNotice] = useState<{
+    txHash: string;
+    remainingUsdc: bigint;
+  } | null>(null);
+  const [isCheckingFreshness, setIsCheckingFreshness] = useState(false);
+  const hasCustomAmountRef = useRef(false);
+  const baselinePaidUsdcRef = useRef<bigint | null>(null);
 
   const payStrings = (lang === "hi" ? hi : en).pay;
 
@@ -96,21 +115,21 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
           if (!ignore) setNotFound(true);
           return;
         }
-        const data = await res.json();
+        const data = (await res.json()) as PublicInvoiceData;
         if (!ignore) {
           setInvoice(data);
-          const isPaid =
-            data.status === "PAID" ||
-            data.status === "PARTIALLY_PAID" ||
-            BigInt(data.remainingUsdc) === 0n;
+          const dataRemaining = BigInt(data.remainingUsdc);
+          const isCompleted = isInvoiceCompletedStatus(data.status, dataRemaining);
 
-          if (isPaid) {
+          if (isCompleted) {
             if (typeof window !== "undefined") {
               localStorage.removeItem(pendingTxStorageKey);
             }
             setPendingTxHash(null);
             setPaymentStep("confirmed");
             setReportStatusMessage(null);
+          } else if (dataRemaining > 0n && !hasCustomAmountRef.current) {
+            setPayAmountInput(formatMicroUsdcForInput(dataRemaining));
           }
         }
       } catch {
@@ -143,28 +162,47 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
     query: { enabled: !!address && !!invoice?.network.routerAddress },
   });
 
+  const paidAmountUsdc = invoice ? BigInt(invoice.paidAmountUsdc || "0") : 0n;
   const remainingUsdc = invoice ? BigInt(invoice.remainingUsdc) : 0n;
-  const userBalance = typeof usdcBalanceRaw === "bigint" ? usdcBalanceRaw : 0n;
-  const currentAllowance = typeof allowanceRaw === "bigint" ? allowanceRaw : 0n;
-
   const isWrongChain = isConnected && chain?.id !== (invoice?.network.chainId || avalancheFuji.id);
-  const isCancelledOrExpired = invoice?.status === "CANCELLED" || invoice?.status === "EXPIRED";
-  const isDraft = invoice?.status === "DRAFT";
-  const isAlreadyPaid = invoice?.status === "PAID" || (remainingUsdc === 0n && invoice !== null && invoice.status !== "DRAFT");
-  const hasInsufficientBalance = isConnected && !isWrongChain && userBalance < remainingUsdc;
-  const effectivePaymentStep = (pendingTxHash && !isAlreadyPaid) ? "waiting_confirmation" : paymentStep;
 
-  const isPaid = isAlreadyPaid || invoice?.status === "PAID" || effectivePaymentStep === "confirmed";
-  const isCancelled = invoice?.status === "CANCELLED";
-  const isExpired = invoice?.status === "EXPIRED" || (isCancelledOrExpired && !isCancelled);
-  const isTerminalOrDraft = isPaid || isCancelled || isExpired || isDraft;
-
-  const isWaitingConfirmation = effectivePaymentStep === "waiting_confirmation";
-  const hasConfirmedReceiptPayment =
-    invoice !== null &&
-    (invoice.status === "PAID" ||
-      (invoice.status === "PARTIALLY_PAID" && BigInt(invoice.paidAmountUsdc || "0") > 0n));
-  const canDownloadReceipt = !isWaitingConfirmation && hasConfirmedReceiptPayment;
+  const {
+    userBalance,
+    currentAllowance,
+    isCancelledOrExpired,
+    isDraft,
+    isAlreadyPaid,
+    amountValidation,
+    selectedMicro,
+    hasInsufficientBalance,
+    effectivePaymentStep,
+    isAmountLocked,
+    isPaid,
+    isCancelled,
+    isExpired,
+    isTerminalOrDraft,
+    canDownloadReceipt,
+    step1Done,
+    step1Active,
+    step2Done,
+    step2Active,
+    step3Done,
+    step3Active,
+    showTotalPaidCard,
+    showPartialBreakdown,
+  } = derivePayViewModel({
+    status: invoice?.status ?? null,
+    paidAmountUsdc,
+    remainingUsdc,
+    payAmountInput,
+    paymentStep,
+    pendingTxHash,
+    isCheckingFreshness,
+    isConnected,
+    isWrongChain,
+    usdcBalanceRaw,
+    allowanceRaw,
+  });
 
   const statusChipStyle = isPaid
     ? { background: "#a4d4c5", color: "#0a0a0a" }
@@ -172,20 +210,22 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
     ? { background: "#fee2e2", color: "#991b1b" }
     : { background: "#ffb084", color: "#0a0a0a" };
 
-  const step1Done = isConnected && !isWrongChain;
-  const step1Active = !isConnected || isWrongChain;
-  const step2Done = step1Done && currentAllowance >= remainingUsdc && remainingUsdc > 0n;
-  const step2Active = step1Done && !step2Done;
-  const step3Done = isAlreadyPaid || effectivePaymentStep === "confirmed";
-  const step3Active = step2Done && !step3Done;
+  const formatUsdc = (micro: bigint | string) => formatExactMicroUsdcDisplay(micro);
 
-  const formatUsdc = (micro: bigint | string) => {
-    const val = typeof micro === "string" ? BigInt(micro) : micro;
-    return (Number(val) / 1_000_000).toLocaleString(undefined, {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 6,
-    });
-  };
+  const amountErrorText = invoice && !isTerminalOrDraft
+    ? formatPartialAmountErrorMessage({
+        reason: amountValidation.reason,
+        minPayMicro: amountValidation.minPayMicro,
+        remainingUsdc,
+        userBalance,
+        strings: payStrings,
+      })
+    : null;
+
+  const invoiceAmountUsdcRef = useRef<bigint | null>(null);
+  useEffect(() => {
+    invoiceAmountUsdcRef.current = invoice ? BigInt(invoice.amountUsdc) : null;
+  }, [invoice]);
 
   const formatAddress = (addr?: string) => {
     if (!addr) return "";
@@ -212,6 +252,43 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
     let cancelled = false;
     let attempts = 0;
     const maxAttempts = 36;
+
+    const completePartialConfirmation = (updatedRemaining: bigint, updatedInvoice?: PublicInvoiceData) => {
+      if (typeof window !== "undefined") {
+        localStorage.removeItem(pendingTxStorageKey);
+      }
+      if (!cancelled) {
+        setPendingTxHash(null);
+        setTxHash(null);
+        setReportStatusMessage(null);
+        hasCustomAmountRef.current = false;
+        setPartialConfirmationNotice({ txHash: activeTx, remainingUsdc: updatedRemaining });
+        setPayAmountInput(formatMicroUsdcForInput(updatedRemaining));
+        if (updatedInvoice) {
+          setInvoice(updatedInvoice);
+        }
+        setPaymentStep("idle");
+        refetchBalance();
+        refetchAllowance();
+      }
+    };
+
+    const completeFullConfirmation = (updatedInvoice?: PublicInvoiceData) => {
+      if (typeof window !== "undefined") {
+        localStorage.removeItem(pendingTxStorageKey);
+      }
+      if (!cancelled) {
+        setPendingTxHash(null);
+        setPartialConfirmationNotice(null);
+        setPaymentStep("confirmed");
+        setReportStatusMessage(null);
+        if (updatedInvoice) {
+          setInvoice(updatedInvoice);
+        }
+        refetchBalance();
+        refetchAllowance();
+      }
+    };
 
     if (publicClient && activeTx.startsWith("0x")) {
       publicClient
@@ -273,18 +350,32 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
         } else {
           const reportData = await reportRes.json();
           if (reportData.status === "PAID" || reportData.status === "PARTIALLY_PAID") {
-            if (typeof window !== "undefined") {
-              localStorage.removeItem(pendingTxStorageKey);
+            const invRes = await fetch(`/api/pay/${publicId}`);
+            let updated: PublicInvoiceData | undefined;
+            if (invRes.ok) {
+              updated = (await invRes.json()) as PublicInvoiceData;
             }
-            if (!cancelled) {
-              setPendingTxHash(null);
-              setPaymentStep("confirmed");
-              setReportStatusMessage(null);
-              refetchBalance();
-              const invRes = await fetch(`/api/pay/${publicId}`);
-              if (invRes.ok) setInvoice(await invRes.json());
+            const fallbackRemaining =
+              invoiceAmountUsdcRef.current !== null && reportData.paidAmountUsdc
+                ? invoiceAmountUsdcRef.current > BigInt(reportData.paidAmountUsdc)
+                  ? invoiceAmountUsdcRef.current - BigInt(reportData.paidAmountUsdc)
+                  : 0n
+                : 0n;
+            const freshRemainingUsdc = updated ? BigInt(updated.remainingUsdc) : fallbackRemaining;
+
+            const decision = evaluateReportConfirmation({
+              reportStatus: reportData.status,
+              freshRemainingUsdc,
+            });
+
+            if (decision.outcome === "paid_full") {
+              completeFullConfirmation(updated);
+              return true;
             }
-            return true;
+            if (decision.outcome === "paid_partial") {
+              completePartialConfirmation(decision.remainingUsdc, updated);
+              return true;
+            }
           } else {
             if (!cancelled) {
               setReportStatusMessage(
@@ -300,16 +391,18 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
         if (invRes.ok) {
           const updated = (await invRes.json()) as PublicInvoiceData;
           if (!cancelled) setInvoice(updated);
-          if (updated.status === "PAID" || updated.status === "PARTIALLY_PAID") {
-            if (typeof window !== "undefined") {
-              localStorage.removeItem(pendingTxStorageKey);
-            }
-            if (!cancelled) {
-              setPendingTxHash(null);
-              setPaymentStep("confirmed");
-              setReportStatusMessage(null);
-              refetchBalance();
-            }
+          const pollOutcome = evaluatePollInvoiceConfirmation({
+            status: updated.status,
+            remainingUsdc: BigInt(updated.remainingUsdc),
+            paidAmountUsdc: BigInt(updated.paidAmountUsdc || "0"),
+            baselinePaidUsdc: baselinePaidUsdcRef.current,
+          });
+          if (pollOutcome.outcome === "paid_full") {
+            completeFullConfirmation(updated);
+            return true;
+          }
+          if (pollOutcome.outcome === "paid_partial") {
+            completePartialConfirmation(pollOutcome.remainingUsdc, updated);
             return true;
           }
         }
@@ -346,10 +439,10 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
       cancelled = true;
       clearInterval(interval);
     };
-  }, [paymentStep, txHash, pendingTxHash, publicId, pendingTxStorageKey, lang, refetchBalance, clearPendingTx, publicClient]);
+  }, [paymentStep, txHash, pendingTxHash, publicId, pendingTxStorageKey, lang, refetchBalance, refetchAllowance, clearPendingTx, publicClient]);
 
   const handlePay = async () => {
-    if (!invoice || !address || isDraft || isCancelledOrExpired) return;
+    if (!invoice || !address || isDraft || isCancelledOrExpired || isAmountLocked) return;
     if (!isConfiguredAddress(invoice?.network?.routerAddress)) {
       setErrorMessage(
         lang === "en"
@@ -358,49 +451,117 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
       );
       return;
     }
+
+    if (!amountValidation.valid || amountValidation.micro === null) {
+      const inlineErr = formatPartialAmountErrorMessage({
+        reason: amountValidation.reason,
+        minPayMicro: amountValidation.minPayMicro,
+        remainingUsdc,
+        userBalance,
+        strings: payStrings,
+      });
+      if (inlineErr) setErrorMessage(inlineErr);
+      return;
+    }
+
+    const selectedAmount = amountValidation.micro;
     setErrorMessage(null);
+    setIsCheckingFreshness(true);
 
     try {
-      const neededAmount = remainingUsdc;
-
-      if (currentAllowance < neededAmount) {
-        setPaymentStep("approving");
-        const approveTx = await writeContractAsync({
-          address: invoice.network.usdcAddress,
-          abi: ERC20_ABI,
-          functionName: "approve",
-          args: [invoice.network.routerAddress, neededAmount],
-        });
-
-        if (!publicClient) {
-          throw new Error("Blockchain client is unavailable.");
+      let freshData: PublicInvoiceData;
+      try {
+        const freshRes = await fetch(`/api/pay/${publicId}`);
+        if (!freshRes.ok) {
+          setErrorMessage(payStrings.errRefreshFailed);
+          return;
         }
-
-        const approveReceipt = await publicClient.waitForTransactionReceipt({
-          hash: approveTx,
-        });
-
-        if (approveReceipt.status !== "success") {
-          throw new Error(
-            lang === "en"
-              ? "USDC approval transaction reverted on-chain."
-              : "USDC स्वीकृति लेनदेन ब्लॉकचेन पर विफल (reverted) हो गया।"
-          );
-        }
-
-        await refetchAllowance();
+        freshData = (await freshRes.json()) as PublicInvoiceData;
+      } catch {
+        setErrorMessage(payStrings.errRefreshFailed);
+        return;
       }
 
-      setPaymentStep("paying");
-      const payTx = await writeContractAsync({
-        address: invoice.network.routerAddress,
-        abi: PAYMENT_ROUTER_ABI,
-        functionName: "pay",
-        args: [
-          invoice.onchainInvoiceId,
-          invoice.merchant.walletAddress,
-          neededAmount,
-        ],
+      setInvoice(freshData);
+
+      const freshness = evaluatePreSubmitFreshness({
+        selectedMicro: selectedAmount,
+        freshStatus: freshData.status,
+        freshRemainingUsdc: freshData.remainingUsdc,
+        freshPaidAmountUsdc: freshData.paidAmountUsdc,
+      });
+
+      if (!freshness.ok) {
+        if (freshness.kind === "already_paid") {
+          if (typeof window !== "undefined") {
+            localStorage.removeItem(pendingTxStorageKey);
+          }
+          setPendingTxHash(null);
+          setPartialConfirmationNotice(null);
+          setPaymentStep("confirmed");
+          setErrorMessage(
+            payStrings.errInvoiceNotPayable.replace("{status}", freshData.status)
+          );
+        } else if (freshness.kind === "not_payable") {
+          setErrorMessage(
+            payStrings.errInvoiceNotPayable.replace("{status}", freshData.status)
+          );
+        } else {
+          setErrorMessage(
+            payStrings.errStaleRemaining.replace(
+              "{amount}",
+              formatUsdc(freshness.freshRemainingUsdc)
+            )
+          );
+        }
+        return;
+      }
+
+      if (!isConfiguredAddress(freshData.network?.routerAddress)) {
+        setErrorMessage(
+          lang === "en"
+            ? "Contract address not configured in this environment. Payment is disabled."
+            : "इस परिवेश में अनुबंध पता कॉन्फ़िगर नहीं है। भुगतान अक्षम है।"
+        );
+        return;
+      }
+
+      setIsCheckingFreshness(false);
+      setPartialConfirmationNotice(null);
+      baselinePaidUsdcRef.current = freshness.freshPaidAmountUsdc;
+
+      const payTx = await executePayApprovalAndTransfer({
+        selectedAmount,
+        currentAllowance,
+        routerAddress: freshData.network.routerAddress,
+        onchainInvoiceId: freshData.onchainInvoiceId,
+        merchantWallet: freshData.merchant.walletAddress,
+        approve: (router, amount) =>
+          writeContractAsync({
+            address: freshData.network.usdcAddress,
+            abi: ERC20_ABI,
+            functionName: "approve",
+            args: [router, amount],
+          }),
+        pay: (invoiceId, merchant, amount) =>
+          writeContractAsync({
+            address: freshData.network.routerAddress as `0x${string}`,
+            abi: PAYMENT_ROUTER_ABI,
+            functionName: "pay",
+            args: [invoiceId, merchant, amount],
+          }),
+        waitForTransactionReceipt: (hash) => {
+          if (!publicClient) {
+            throw new Error("Blockchain client is unavailable.");
+          }
+          return publicClient.waitForTransactionReceipt({ hash });
+        },
+        refetchAllowance,
+        onStepChange: setPaymentStep,
+        approvalRevertedMessage:
+          lang === "en"
+            ? "USDC approval transaction reverted on-chain."
+            : "USDC स्वीकृति लेनदेन ब्लॉकचेन पर विफल (reverted) हो गया।",
       });
 
       setTxHash(payTx);
@@ -438,6 +599,8 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
         setErrorMessage(msg.slice(0, 160));
       }
       setPaymentStep("idle");
+    } finally {
+      setIsCheckingFreshness(false);
     }
   };
 
@@ -720,18 +883,6 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
             ) : null}
             {canDownloadReceipt && renderReceiptDownloadButton("dark")}
           </div>
-        ) : canDownloadReceipt ? (
-          <div
-            data-testid="partial-receipt-notice"
-            className="p-5 rounded-[22px] bg-[#faf5e8] border border-[#0a0a0a] text-center flex flex-col items-center gap-2.5"
-          >
-            <p className="text-xs text-[#3a3a3a] m-0">
-              {lang === "en"
-                ? "Partial payment confirmed on Avalanche Fuji."
-                : "Avalanche Fuji पर आंशिक भुगतान की पुष्टि हो चुकी है।"}
-            </p>
-            {renderReceiptDownloadButton("light")}
-          </div>
         ) : isCancelledOrExpired ? (
           <div className="p-6 rounded-[22px] bg-[#fee2e2] border border-[#fecaca] text-[#991b1b] text-center flex flex-col items-center gap-2">
             <div className="w-11 h-11 rounded-full bg-[#991b1b] text-white flex items-center justify-center text-lg font-bold">
@@ -747,6 +898,7 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
                 ? "This invoice is no longer active and cannot accept new payments."
                 : "यह चालान अब सक्रिय नहीं है और नया भुगतान स्वीकार नहीं कर सकता।"}
             </p>
+            {!isCancelled && canDownloadReceipt && renderReceiptDownloadButton("light")}
           </div>
         ) : isDraft ? (
           <div
@@ -804,6 +956,40 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
                 : "अटका हुआ है? पुनः प्रयास करने के लिए लंबित स्थिति हटाएं"}
             </button>
           </div>
+        ) : partialConfirmationNotice ? (
+          <div
+            data-testid="partial-payment-received-notice"
+            className="p-5 rounded-[22px] bg-[#a4d4c5]/35 border border-[#173f32] text-[#0a0a0a] text-center flex flex-col items-center gap-2"
+          >
+            <div className="w-9 h-9 rounded-full bg-[#173f32] text-[#fffaf0] flex items-center justify-center text-sm font-bold">
+              ✓
+            </div>
+            <div className="font-medium text-sm text-[#173f32]">
+              {payStrings.paymentReceivedRemaining.replace(
+                "{amount}",
+                formatUsdc(partialConfirmationNotice.remainingUsdc)
+              )}
+            </div>
+            <a
+              href={`${invoice.network.explorerUrl}/tx/${partialConfirmationNotice.txHash}`}
+              target="_blank"
+              rel="noreferrer"
+              className="text-xs font-medium text-[#173f32] underline"
+            >
+              {lang === "en" ? "View Transaction on Snowtrace ↗" : "Snowtrace पर लेनदेन देखें ↗"}
+            </a>
+            {canDownloadReceipt && renderReceiptDownloadButton("light")}
+          </div>
+        ) : canDownloadReceipt ? (
+          <div
+            data-testid="partial-receipt-notice"
+            className="p-5 rounded-[22px] bg-[#faf5e8] border border-[#0a0a0a] text-center flex flex-col items-center gap-2.5"
+          >
+            <p className="text-xs text-[#3a3a3a] m-0">
+              {payStrings.partialPaymentConfirmed}
+            </p>
+            {renderReceiptDownloadButton("light")}
+          </div>
         ) : null}
 
         {errorMessage && (
@@ -850,19 +1036,124 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
               </span>
             </div>
           )}
-          <div className="flex items-baseline justify-between pt-3 border-t border-[#e5e5e5]">
-            <span className="text-sm text-[#3a3a3a]">
-              {isPaid
-                ? (lang === "en" ? "Total paid" : "कुल भुगतान")
-                : (lang === "en" ? "Total due" : "कुल देय राशि")}
-            </span>
-            <span>
-              <span className="text-4xl font-light font-mono tabular-nums tracking-[-0.04em] text-[#0a0a0a]">
-                {isPaid ? formatUsdc(invoice.amountUsdc) : formatUsdc(remainingUsdc)}
-              </span>{" "}
-              <span className="text-sm font-medium text-[#b64d31]">USDC</span>
-            </span>
-          </div>
+
+          {showTotalPaidCard ? (
+            <div className="flex items-baseline justify-between pt-3 border-t border-[#e5e5e5]">
+              <span className="text-sm text-[#3a3a3a]">
+                {lang === "en" ? "Total paid" : "कुल भुगतान"}
+              </span>
+              <span>
+                <span className="text-4xl font-light font-mono tabular-nums tracking-[-0.04em] text-[#0a0a0a]">
+                  {formatUsdc(paidAmountUsdc > 0n ? paidAmountUsdc : invoice.amountUsdc)}
+                </span>{" "}
+                <span className="text-sm font-medium text-[#b64d31]">USDC</span>
+              </span>
+            </div>
+          ) : showPartialBreakdown ? (
+            <div
+              className="pt-3 border-t border-[#e5e5e5] flex flex-col gap-2"
+              data-testid="payment-breakdown"
+            >
+              <div className="flex items-center justify-between text-sm">
+                <span className="text-[#6a6a6a]">{payStrings.invoiceTotal}</span>
+                <span className="font-mono text-[#0a0a0a]">{formatUsdc(invoice.amountUsdc)} USDC</span>
+              </div>
+              <div className="flex items-center justify-between text-sm">
+                <span className="text-[#6a6a6a]">{payStrings.paidSoFar}</span>
+                <span className="font-mono text-[#173f32]">{formatUsdc(paidAmountUsdc)} USDC</span>
+              </div>
+              <div className="flex items-baseline justify-between pt-2 border-t border-[#e5e5e5]/70">
+                <span className="text-sm font-bold text-[#0a0a0a]">{payStrings.remaining}</span>
+                <span>
+                  <span className="text-3xl sm:text-4xl font-bold font-mono tabular-nums tracking-[-0.04em] text-[#0a0a0a]">
+                    {formatUsdc(remainingUsdc)}
+                  </span>{" "}
+                  <span className="text-sm font-bold text-[#b64d31]">USDC</span>
+                </span>
+              </div>
+            </div>
+          ) : (
+            <div className="flex items-baseline justify-between pt-3 border-t border-[#e5e5e5]">
+              <span className="text-sm text-[#3a3a3a]">
+                {lang === "en" ? "Total due" : "कुल देय राशि"}
+              </span>
+              <span>
+                <span className="text-4xl font-light font-mono tabular-nums tracking-[-0.04em] text-[#0a0a0a]">
+                  {formatUsdc(remainingUsdc)}
+                </span>{" "}
+                <span className="text-sm font-medium text-[#b64d31]">USDC</span>
+              </span>
+            </div>
+          )}
+
+          {!isTerminalOrDraft && (
+            <div className="pt-3.5 border-t border-[#e5e5e5] flex flex-col gap-2">
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="pay-amount-input" className="text-xs font-medium text-[#3a3a3a]">
+                  {payStrings.payAmountLabel}
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="quick-full-btn"
+                    disabled={isAmountLocked}
+                    onClick={() => {
+                      hasCustomAmountRef.current = false;
+                      setErrorMessage(null);
+                      setPayAmountInput(formatMicroUsdcForInput(remainingUsdc));
+                    }}
+                    className="px-2.5 py-1 rounded-full text-[11px] font-medium border border-[#0a0a0a]/20 bg-[#fffaf0] hover:bg-[#f0ead6] text-[#0a0a0a] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                  >
+                    {payStrings.fullRemaining}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="quick-half-btn"
+                    disabled={isAmountLocked}
+                    onClick={() => {
+                      hasCustomAmountRef.current = true;
+                      setErrorMessage(null);
+                      const halfMicro = computeHalfRemainingMicro(remainingUsdc);
+                      setPayAmountInput(formatMicroUsdcForInput(halfMicro));
+                    }}
+                    className="px-2.5 py-1 rounded-full text-[11px] font-medium border border-[#0a0a0a]/20 bg-[#fffaf0] hover:bg-[#f0ead6] text-[#0a0a0a] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                  >
+                    {payStrings.halfPercent}
+                  </button>
+                </div>
+              </div>
+              <div className="relative flex items-center">
+                <input
+                  id="pay-amount-input"
+                  data-testid="pay-amount-input"
+                  type="text"
+                  inputMode="decimal"
+                  autoComplete="off"
+                  disabled={isAmountLocked}
+                  value={payAmountInput}
+                  onChange={(e) => {
+                    hasCustomAmountRef.current = true;
+                    setErrorMessage(null);
+                    setPayAmountInput(e.target.value);
+                  }}
+                  aria-invalid={!amountValidation.valid}
+                  className="w-full px-3.5 py-2.5 pr-16 rounded-[12px] bg-[#fffaf0] border border-[#0a0a0a]/25 focus:border-[#0a0a0a] focus:outline-none font-mono text-base font-medium text-[#0a0a0a] disabled:opacity-55 disabled:cursor-not-allowed"
+                />
+                <span className="absolute right-3.5 text-xs font-medium text-[#b64d31] pointer-events-none">
+                  USDC
+                </span>
+              </div>
+              {amountErrorText && (
+                <p
+                  role="alert"
+                  data-testid="pay-amount-error"
+                  className="text-xs text-[#991b1b] m-0"
+                >
+                  {amountErrorText}
+                </p>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Mint Approval Box */}
@@ -872,11 +1163,17 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
               <path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z" />
               <path d="M9 12l2 2 4-4" />
             </svg>
-            <div className="text-xs leading-relaxed text-[#173f32]">
-              {lang === "en" ? (
-                <>You approve exactly <b>{formatUsdc(remainingUsdc)} USDC</b>, never unlimited. Funds go straight to the merchant.</>
+            <div className="text-xs leading-relaxed text-[#173f32]" data-testid="exact-approval-notice">
+              {selectedMicro !== null && selectedMicro > 0n ? (
+                lang === "en" ? (
+                  <>You approve exactly <b>{formatUsdc(selectedMicro)} USDC</b>, never unlimited. Funds go straight to the merchant.</>
+                ) : (
+                  <>आप केवल सटीक <b>{formatUsdc(selectedMicro)} USDC</b> स्वीकृत करते हैं, कभी असीमित नहीं। धन सीधे व्यापारी को जाता है।</>
+                )
+              ) : lang === "en" ? (
+                <>You approve only the exact USDC amount entered above, never unlimited. Funds go straight to the merchant.</>
               ) : (
-                <>आप केवल सटीक <b>{formatUsdc(remainingUsdc)} USDC</b> स्वीकृत करते हैं, कभी असीमित नहीं। धन सीधे व्यापारी को जाता है।</>
+                <>आप ऊपर दर्ज सटीक USDC राशि ही स्वीकृत करते हैं, कभी असीमित नहीं। धन सीधे व्यापारी को जाता है।</>
               )}
             </div>
           </div>
@@ -943,8 +1240,13 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
             ) : (
               <button
                 type="button"
+                data-testid="pay-submit-btn"
                 onClick={handlePay}
-                disabled={effectivePaymentStep !== "idle" || !!pendingTxHash || !isConfiguredAddress(invoice?.network?.routerAddress)}
+                disabled={
+                  isAmountLocked ||
+                  !isConfiguredAddress(invoice?.network?.routerAddress) ||
+                  !amountValidation.valid
+                }
                 className="w-full min-h-[56px] flex items-center justify-center rounded-full bg-[#0a0a0a] hover:bg-[#1f1f1f] text-[#fffaf0] font-medium text-base shadow-[0_14px_28px_rgba(10,10,10,0.3)] cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed transition-all"
               >
                 {effectivePaymentStep === "approving"
@@ -953,17 +1255,21 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
                   ? (lang === "en" ? "Paying on-chain..." : "भुगतान किया जा रहा है...")
                   : isAlreadyPaid || (effectivePaymentStep as string) === "confirmed"
                   ? (lang === "en" ? "Payment completed" : "भुगतान संपन्न")
-                  : hasInsufficientBalance
+                  : hasInsufficientBalance && amountValidation.reason === "exceeds_balance"
                   ? (lang === "en" ? "Insufficient USDC balance" : "अपर्याप्त USDC शेष")
                   : isDraft
                   ? (lang === "en" ? "Invoice not yet issued" : "चालान अभी जारी नहीं हुआ")
                   : isCancelledOrExpired
                   ? (lang === "en" ? "Invoice inactive" : "चालान निष्क्रिय")
-                  : (
-                    lang === "en"
-                      ? `Approve and pay ${formatUsdc(remainingUsdc)} USDC`
-                      : `${formatUsdc(remainingUsdc)} USDC स्वीकृत कर भुगतान करें`
-                  )}
+                  : selectedMicro === null || !amountValidation.valid
+                  ? (lang === "en" ? "Enter valid USDC amount" : "मान्य USDC राशि दर्ज करें")
+                  : currentAllowance >= selectedMicro
+                  ? (lang === "en"
+                      ? `Pay ${formatUsdc(selectedMicro)} USDC`
+                      : `${formatUsdc(selectedMicro)} USDC का भुगतान करें`)
+                  : (lang === "en"
+                      ? `Approve and pay ${formatUsdc(selectedMicro)} USDC`
+                      : `${formatUsdc(selectedMicro)} USDC स्वीकृत कर भुगतान करें`)}
               </button>
             )}
             {!isConfiguredAddress(invoice?.network?.routerAddress) && (

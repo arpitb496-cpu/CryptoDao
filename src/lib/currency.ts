@@ -39,3 +39,72 @@ export function parseUsdcToMicro(input: string | number): bigint {
 
   return wholePart * USDC_UNIT + fracPart;
 }
+
+export const STRICT_USDC_INPUT_REGEX = /^\d+(\.\d{1,6})?$/;
+
+/**
+ * Strictly parses a positive USDC decimal string into micro-USDC bigint (no floats).
+ * Accepts only `^\d+(\.\d{1,6})?$`; returns null for empty strings, zero, negatives,
+ * scientific notation, or more than 6 decimal places.
+ */
+export function parseStrictUsdcInput(input: string): bigint | null {
+  if (typeof input !== "string") {
+    return null;
+  }
+
+  const trimmed = input.trim();
+  if (!STRICT_USDC_INPUT_REGEX.test(trimmed)) {
+    return null;
+  }
+
+  const dotIndex = trimmed.indexOf(".");
+  const wholeStr = dotIndex === -1 ? trimmed : trimmed.slice(0, dotIndex);
+  const fracStr = dotIndex === -1 ? "" : trimmed.slice(dotIndex + 1);
+  const paddedFrac = fracStr.padEnd(6, "0");
+
+  const micro = BigInt(wholeStr) * USDC_UNIT + BigInt(paddedFrac);
+  if (micro <= 0n) {
+    return null;
+  }
+
+  return micro;
+}
+
+/**
+ * Formats micro-USDC bigint as an exact ungrouped ASCII decimal string (2..6 decimals)
+ * suitable for pre-filling amount inputs without commas or float loss.
+ */
+export function formatMicroUsdcForInput(microAmount: bigint): string {
+  if (microAmount <= 0n) {
+    return "0.00";
+  }
+
+  const whole = microAmount / USDC_UNIT;
+  const frac = (microAmount % USDC_UNIT).toString().padStart(6, "0");
+  let end = frac.length;
+  while (end > 2 && frac[end - 1] === "0") {
+    end--;
+  }
+
+  return `${whole.toString()}.${frac.slice(0, end)}`;
+}
+
+/**
+ * Formats micro-USDC bigint for UI display with thousands commas and 2..6 decimals
+ * using integer bigint division only.
+ */
+export function formatExactMicroUsdcDisplay(microAmount: bigint | string): string {
+  const bigVal = typeof microAmount === "string" ? BigInt(microAmount) : microAmount;
+  const isNegative = bigVal < 0n;
+  const absVal = isNegative ? -bigVal : bigVal;
+
+  const whole = absVal / USDC_UNIT;
+  const frac = (absVal % USDC_UNIT).toString().padStart(6, "0");
+  let end = frac.length;
+  while (end > 2 && frac[end - 1] === "0") {
+    end--;
+  }
+
+  const wholeGrouped = whole.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return `${isNegative ? "-" : ""}${wholeGrouped}.${frac.slice(0, end)}`;
+}

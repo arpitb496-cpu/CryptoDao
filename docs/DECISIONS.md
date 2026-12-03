@@ -53,6 +53,9 @@ This document records the architectural, technical, product, and security decisi
   - **`PARTIALLY_PAID`**: If `0 < cumulativePaid < invoice.amountUsdc`, invoice moves to `PARTIALLY_PAID`. The payer UI displays remaining balance due (`invoice.amountUsdc - cumulativePaid`).
   - **Overpayments & Unexpected Payments**: If `cumulativePaid > invoice.amountUsdc` or if unexpected payments arrive for cancelled/expired invoices, the payment is recorded in `PaymentEvent` audit logs and flagged prominently on the merchant dashboard (never silently ignored or discarded).
   - **Dust Threshold Protection**: Micro-dust transactions below a threshold (`< 0.01 USDC` / `10_000` micro-units) do not trigger invoice status changes on their own to prevent griefing/notification spam.
+  - **Minimum Partial Payment Rule**: The payer UI enforces a minimum single payment of `min(1.00 USDC, remainingUsdc)` (`1,000,000` micro-USDC, or the entire remaining balance when less than `1.00 USDC` remains).
+  - **Payer UI Cap at Remaining Balance**: Before opening the wallet, the payer UI caps entered amounts at `remainingUsdc` and re-fetches `GET /api/pay/[publicId]` so a stale selection above the latest remaining balance is stopped client-side.
+  - **Concurrent Overpayments**: If two payers submit transactions at the same time, overpayment is not blocked on-chain because the smart contract stores zero per-invoice state; the server records both transfers and flags `OVERPAYMENT_RECEIVED` in `AuditLog`.
 
 ### 4.1 Dust Payment Accounting (< 0.01 USDC / 10,000 micro-USDC)
 * **Storage & Ledger**: Every confirmed payment event—regardless of size—is stored in `PaymentEvent` and contributes to the cumulative received total (`invoice.paidAmountUsdc`).

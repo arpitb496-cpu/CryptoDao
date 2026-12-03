@@ -1,0 +1,453 @@
+import { describe, it, expect, vi } from "vitest";
+import {
+  formatExactMicroUsdcDisplay,
+  formatMicroUsdcForInput,
+  parseStrictUsdcInput,
+} from "@/lib/currency";
+import {
+  computeHalfRemainingMicro,
+  derivePayViewModel,
+  evaluatePollInvoiceConfirmation,
+  evaluatePreSubmitFreshness,
+  evaluateReportConfirmation,
+  executePayApprovalAndTransfer,
+  formatPartialAmountErrorMessage,
+  getMinPartialPayMicro,
+  isInvoiceCompletedStatus,
+  isInvoicePayableStatus,
+  validatePartialPaymentAmount,
+} from "@/lib/pay/partial-payment";
+import en from "@/locales/en.json";
+import hi from "@/locales/hi.json";
+
+describe("Strict micro-USDC parser (parseStrictUsdcInput)", () => {
+  it("parses valid positive integer, 0.01-style, and up to 6-decimal inputs into exact bigint", () => {
+    expect(parseStrictUsdcInput("0.01")).toBe(10_000n);
+    expect(parseStrictUsdcInput("1")).toBe(1_000_000n);
+    expect(parseStrictUsdcInput("10.50")).toBe(10_500_000n);
+    expect(parseStrictUsdcInput("0.000001")).toBe(1n);
+    expect(parseStrictUsdcInput("123.123456")).toBe(123_123_456n);
+    expect(parseStrictUsdcInput(" 004.25 ")).toBe(4_250_000n);
+  });
+
+  it("rejects empty, zero, negatives, scientific notation, >6 decimals, and malformed strings", () => {
+    const invalidInputs = [
+      "",
+      "   ",
+      "0",
+      "0.0",
+      "0.000000",
+      "-1",
+      "-0.01",
+      "+5",
+      "1e3",
+      "1E-2",
+      "1.23e4",
+      ".5",
+      "5.",
+      "1.1234567",
+      "0.0000001",
+      "1,000",
+      "10 USDC",
+      "NaN",
+      "Infinity",
+    ];
+
+    for (const val of invalidInputs) {
+      expect(parseStrictUsdcInput(val), `Expected null for "${val}"`).toBeNull();
+    }
+  });
+});
+
+describe("Partial payment validation & bigint helpers", () => {
+  it("computes minimum as min(1.00 USDC, remainingUsdc)", () => {
+    expect(getMinPartialPayMicro(10_000_000n)).toBe(1_000_000n);
+    expect(getMinPartialPayMicro(1_000_000n)).toBe(1_000_000n);
+    expect(getMinPartialPayMicro(500_000n)).toBe(500_000n);
+    expect(getMinPartialPayMicro(10_000n)).toBe(10_000n);
+    expect(getMinPartialPayMicro(0n)).toBe(0n);
+  });
+
+  it("computes 50% rounded UP to 6 decimals and never below minimum", () => {
+    expect(computeHalfRemainingMicro(10_000_000n)).toBe(5_000_000n);
+    expect(computeHalfRemainingMicro(5_000_001n)).toBe(2_500_001n);
+    expect(computeHalfRemainingMicro(1_500_001n)).toBe(1_000_000n);
+    expect(computeHalfRemainingMicro(800_000n)).toBe(800_000n);
+    expect(computeHalfRemainingMicro(3n)).toBe(3n);
+  });
+
+  it("validates format, 6-decimal, remaining, minimum, and balance bounds strictly", () => {
+    const remaining = 10_000_000n; // 10.00 USDC
+    const balance = 6_000_000n; // 6.00 USDC
+
+    // Valid within remaining, >= 1.00 USDC, <= balance
+    expect(
+      validatePartialPaymentAmount({
+        input: "5.123456",
+        remainingUsdc: remaining,
+        userBalance: balance,
+        checkBalance: true,
+      })
+    ).toEqual({
+      valid: true,
+      micro: 5_123_456n,
+      reason: null,
+      minPayMicro: 1_000_000n,
+    });
+
+    // Exact balance match is allowed
+    expect(
+      validatePartialPaymentAmount({
+        input: "6.00",
+        remainingUsdc: remaining,
+        userBalance: balance,
+        checkBalance: true,
+      }).valid
+    ).toBe(true);
+
+    // Exact remaining match allowed when wallet has enough balance
+    expect(
+      validatePartialPaymentAmount({
+        input: "10.00",
+        remainingUsdc: remaining,
+        userBalance: 10_000_000n,
+        checkBalance: true,
+      }).valid
+    ).toBe(true);
+
+    // Below 1.00 USDC minimum when remaining >= 1.00 USDC
+    expect(
+      validatePartialPaymentAmount({
+        input: "0.01",
+        remainingUsdc: remaining,
+        userBalance: balance,
+        checkBalance: true,
+      })
+    ).toMatchObject({ valid: false, reason: "below_minimum" });
+
+    // Whole 0.01 remainder IS allowed when remaining is 0.01 USDC
+    expect(
+      validatePartialPaymentAmount({
+        input: "0.01",
+        remainingUsdc: 10_000n,
+        userBalance: balance,
+        checkBalance: true,
+      })
+    ).toEqual({
+      valid: true,
+      micro: 10_000n,
+      reason: null,
+      minPayMicro: 10_000n,
+    });
+
+    // Exceeds balance
+    expect(
+      validatePartialPaymentAmount({
+        input: "7.00",
+        remainingUsdc: remaining,
+        userBalance: balance,
+        checkBalance: true,
+      })
+    ).toMatchObject({ valid: false, micro: 7_000_000n, reason: "exceeds_balance" });
+
+    // Disconnected skips wallet balance failure while enforcing format/min/remaining
+    expect(
+      validatePartialPaymentAmount({
+        input: "10.00",
+        remainingUsdc: remaining,
+        userBalance: 0n,
+        checkBalance: false,
+      }).valid
+    ).toBe(true);
+
+    // Exceeds remaining
+    expect(
+      validatePartialPaymentAmount({
+        input: "10.000001",
+        remainingUsdc: remaining,
+        userBalance: 50_000_000n,
+        checkBalance: true,
+      })
+    ).toMatchObject({ valid: false, reason: "exceeds_remaining" });
+
+    // Rejects >6 decimals, zero, empty, negative, scientific notation
+    expect(
+      validatePartialPaymentAmount({ input: "1.1234567", remainingUsdc: remaining }).reason
+    ).toBe("invalid_decimals");
+    expect(
+      validatePartialPaymentAmount({ input: "0", remainingUsdc: remaining }).reason
+    ).toBe("zero");
+    expect(
+      validatePartialPaymentAmount({ input: "", remainingUsdc: remaining }).reason
+    ).toBe("empty");
+    expect(
+      validatePartialPaymentAmount({ input: "-1", remainingUsdc: remaining }).reason
+    ).toBe("invalid_format");
+    expect(
+      validatePartialPaymentAmount({ input: "1e3", remainingUsdc: remaining }).reason
+    ).toBe("invalid_format");
+  });
+
+  it("formats input and display values in pure bigint without commas in input strings", () => {
+    const amounts = [1n, 10_000n, 1_000_000n, 1_234_567n, 1_250_000_000n];
+    for (const micro of amounts) {
+      const inputStr = formatMicroUsdcForInput(micro);
+      expect(inputStr).not.toContain(",");
+      expect(parseStrictUsdcInput(inputStr)).toBe(micro);
+    }
+
+    expect(formatExactMicroUsdcDisplay(1_250_000_000n)).toBe("1,250.00");
+    expect(formatExactMicroUsdcDisplay(1_123_456n)).toBe("1.123456");
+  });
+});
+
+describe("Partial-payment completion, freshness, and polling transitions", () => {
+  it("keeps PARTIALLY_PAID with positive remainingUsdc unlocked and payable", () => {
+    expect(isInvoiceCompletedStatus("PARTIALLY_PAID", 5_000_000n)).toBe(false);
+    expect(isInvoicePayableStatus("PARTIALLY_PAID", 5_000_000n)).toBe(true);
+
+    expect(isInvoiceCompletedStatus("PAID", 0n)).toBe(true);
+    expect(isInvoiceCompletedStatus("SENT", 0n)).toBe(true);
+    expect(isInvoiceCompletedStatus("DRAFT", 0n)).toBe(false);
+    expect(isInvoicePayableStatus("CANCELLED", 5_000_000n)).toBe(false);
+    expect(isInvoicePayableStatus("EXPIRED", 5_000_000n)).toBe(false);
+    expect(isInvoicePayableStatus("DRAFT", 5_000_000n)).toBe(false);
+  });
+
+  it("rejects stale remaining or non-payable invoices before opening wallet", () => {
+    expect(
+      evaluatePreSubmitFreshness({
+        selectedMicro: 5_000_000n,
+        freshStatus: "PARTIALLY_PAID",
+        freshRemainingUsdc: "3000000",
+        freshPaidAmountUsdc: "7000000",
+      })
+    ).toEqual({
+      ok: false,
+      kind: "stale_remaining",
+      status: "PARTIALLY_PAID",
+      freshRemainingUsdc: 3_000_000n,
+    });
+
+    expect(
+      evaluatePreSubmitFreshness({
+        selectedMicro: 5_000_000n,
+        freshStatus: "PAID",
+        freshRemainingUsdc: "0",
+        freshPaidAmountUsdc: "10000000",
+      })
+    ).toMatchObject({ ok: false, kind: "already_paid" });
+
+    expect(
+      evaluatePreSubmitFreshness({
+        selectedMicro: 5_000_000n,
+        freshStatus: "CANCELLED",
+        freshRemainingUsdc: "5000000",
+        freshPaidAmountUsdc: "5000000",
+      })
+    ).toMatchObject({ ok: false, kind: "not_payable" });
+
+    expect(
+      evaluatePreSubmitFreshness({
+        selectedMicro: 3_000_000n,
+        freshStatus: "PARTIALLY_PAID",
+        freshRemainingUsdc: "5000000",
+        freshPaidAmountUsdc: "5000000",
+      })
+    ).toEqual({
+      ok: true,
+      freshRemainingUsdc: 5_000_000n,
+      freshPaidAmountUsdc: 5_000_000n,
+    });
+  });
+
+  it("evaluates report and poll transitions without premature completion on second partial tx", () => {
+    expect(
+      evaluateReportConfirmation({
+        reportStatus: "PARTIALLY_PAID",
+        freshRemainingUsdc: 4_000_000n,
+      })
+    ).toEqual({ outcome: "paid_partial", remainingUsdc: 4_000_000n });
+
+    expect(
+      evaluateReportConfirmation({
+        reportStatus: "PAID",
+        freshRemainingUsdc: 0n,
+      })
+    ).toEqual({ outcome: "paid_full" });
+
+    // Second partial payment in flight: server still reports baseline paidAmountUsdc -> stay pending
+    expect(
+      evaluatePollInvoiceConfirmation({
+        status: "PARTIALLY_PAID",
+        remainingUsdc: 6_000_000n,
+        paidAmountUsdc: 4_000_000n,
+        baselinePaidUsdc: 4_000_000n,
+      })
+    ).toEqual({ outcome: "pending" });
+
+    // Once new payment lands and paidAmountUsdc exceeds baseline -> paid_partial
+    expect(
+      evaluatePollInvoiceConfirmation({
+        status: "PARTIALLY_PAID",
+        remainingUsdc: 3_000_000n,
+        paidAmountUsdc: 7_000_000n,
+        baselinePaidUsdc: 4_000_000n,
+      })
+    ).toEqual({ outcome: "paid_partial", remainingUsdc: 3_000_000n });
+  });
+});
+
+describe("PayInvoiceClient view-model derivation & exact-amount flow", () => {
+  it("keeps PARTIALLY_PAID unlocked, shows 3-line breakdown, enables receipt, and evaluates step2Done via selectedMicro", () => {
+    const vm = derivePayViewModel({
+      status: "PARTIALLY_PAID",
+      paidAmountUsdc: 40_000_000n,
+      remainingUsdc: 60_000_000n,
+      payAmountInput: "25.00",
+      paymentStep: "idle",
+      pendingTxHash: null,
+      isCheckingFreshness: false,
+      isConnected: true,
+      isWrongChain: false,
+      usdcBalanceRaw: 50_000_000n,
+      allowanceRaw: 30_000_000n,
+    });
+
+    expect(vm.isPaid).toBe(false);
+    expect(vm.isAlreadyPaid).toBe(false);
+    expect(vm.isTerminalOrDraft).toBe(false);
+    expect(vm.isAmountLocked).toBe(false);
+    expect(vm.canDownloadReceipt).toBe(true);
+    expect(vm.showPartialBreakdown).toBe(true);
+    expect(vm.showTotalPaidCard).toBe(false);
+    expect(vm.selectedMicro).toBe(25_000_000n);
+    expect(vm.hasInsufficientBalance).toBe(false);
+    // Allowance 30 >= selected 25 -> step2Done true even though remaining is 60
+    expect(vm.step2Done).toBe(true);
+  });
+
+  it("locks inputs and quick buttons for approving, paying, waiting_confirmation, or freshness check", () => {
+    for (const step of ["approving", "paying", "waiting_confirmation"] as const) {
+      const vm = derivePayViewModel({
+        status: "SENT",
+        paidAmountUsdc: 0n,
+        remainingUsdc: 50_000_000n,
+        payAmountInput: "25.00",
+        paymentStep: step,
+        pendingTxHash: null,
+        isCheckingFreshness: false,
+        isConnected: true,
+        isWrongChain: false,
+        usdcBalanceRaw: 100_000_000n,
+        allowanceRaw: 0n,
+      });
+      expect(vm.isAmountLocked, `Expected locked during ${step}`).toBe(true);
+    }
+
+    const freshnessLocked = derivePayViewModel({
+      status: "SENT",
+      paidAmountUsdc: 0n,
+      remainingUsdc: 50_000_000n,
+      payAmountInput: "25.00",
+      paymentStep: "idle",
+      pendingTxHash: null,
+      isCheckingFreshness: true,
+      isConnected: true,
+      isWrongChain: false,
+      usdcBalanceRaw: 100_000_000n,
+      allowanceRaw: 0n,
+    });
+    expect(freshnessLocked.isAmountLocked).toBe(true);
+  });
+
+  it("calls approve(router, selectedAmount) and pay(invoiceId, merchant, selectedAmount) when allowance < selectedAmount", async () => {
+    const router = "0x1111111111111111111111111111111111111111" as const;
+    const invoiceId = ("0x" + "aa".repeat(32)) as `0x${string}`;
+    const merchant = "0x2222222222222222222222222222222222222222" as const;
+    const approveSpy = vi.fn(async () => ("0x" + "11".repeat(32)) as `0x${string}`);
+    const paySpy = vi.fn(async () => ("0x" + "22".repeat(32)) as `0x${string}`);
+    const steps: string[] = [];
+
+    const tx = await executePayApprovalAndTransfer({
+      selectedAmount: 25_500_000n,
+      currentAllowance: 10_000_000n,
+      routerAddress: router,
+      onchainInvoiceId: invoiceId,
+      merchantWallet: merchant,
+      approve: approveSpy,
+      pay: paySpy,
+      waitForTransactionReceipt: async () => ({ status: "success" }),
+      refetchAllowance: async () => {},
+      onStepChange: (s) => steps.push(s),
+      approvalRevertedMessage: "reverted",
+    });
+
+    expect(tx).toBe("0x" + "22".repeat(32));
+    expect(approveSpy).toHaveBeenCalledTimes(1);
+    expect(approveSpy).toHaveBeenCalledWith(router, 25_500_000n);
+    expect(paySpy).toHaveBeenCalledTimes(1);
+    expect(paySpy).toHaveBeenCalledWith(invoiceId, merchant, 25_500_000n);
+    expect(steps).toEqual(["approving", "paying"]);
+  });
+
+  it("skips approve completely when existing allowance >= selectedAmount", async () => {
+    const router = "0x1111111111111111111111111111111111111111" as const;
+    const invoiceId = ("0x" + "aa".repeat(32)) as `0x${string}`;
+    const merchant = "0x2222222222222222222222222222222222222222" as const;
+    const approveSpy = vi.fn(async () => ("0x" + "11".repeat(32)) as `0x${string}`);
+    const paySpy = vi.fn(async () => ("0x" + "22".repeat(32)) as `0x${string}`);
+    const steps: string[] = [];
+
+    await executePayApprovalAndTransfer({
+      selectedAmount: 25_000_000n,
+      currentAllowance: 25_000_000n,
+      routerAddress: router,
+      onchainInvoiceId: invoiceId,
+      merchantWallet: merchant,
+      approve: approveSpy,
+      pay: paySpy,
+      waitForTransactionReceipt: async () => ({ status: "success" }),
+      refetchAllowance: async () => {},
+      onStepChange: (s) => steps.push(s),
+      approvalRevertedMessage: "reverted",
+    });
+
+    expect(approveSpy).not.toHaveBeenCalled();
+    expect(paySpy).toHaveBeenCalledTimes(1);
+    expect(paySpy).toHaveBeenCalledWith(invoiceId, merchant, 25_000_000n);
+    expect(steps).toEqual(["paying"]);
+  });
+
+  it("formats inline validation errors in both English and Hindi with interpolated amounts", () => {
+    expect(
+      formatPartialAmountErrorMessage({
+        reason: "exceeds_remaining",
+        minPayMicro: 1_000_000n,
+        remainingUsdc: 60_000_000n,
+        userBalance: 100_000_000n,
+        strings: en.pay,
+      })
+    ).toBe("Amount cannot exceed the remaining 60.00 USDC.");
+
+    expect(
+      formatPartialAmountErrorMessage({
+        reason: "exceeds_remaining",
+        minPayMicro: 1_000_000n,
+        remainingUsdc: 60_000_000n,
+        userBalance: 100_000_000n,
+        strings: hi.pay,
+      })
+    ).toBe("राशि शेष 60.00 USDC से अधिक नहीं हो सकती।");
+
+    expect(
+      formatPartialAmountErrorMessage({
+        reason: "below_minimum",
+        minPayMicro: 1_000_000n,
+        remainingUsdc: 60_000_000n,
+        userBalance: 100_000_000n,
+        strings: hi.pay,
+      })
+    ).toBe("न्यूनतम भुगतान 1.00 USDC है।");
+  });
+});
