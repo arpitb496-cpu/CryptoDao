@@ -7,8 +7,10 @@ import { useAccount, useSwitchChain, useReadContract, useWriteContract, usePubli
 import { ConnectButton } from "@rainbow-me/rainbowkit";
 import { ERC20_ABI, PAYMENT_ROUTER_ABI } from "@/config/contracts";
 import { avalancheFuji } from "viem/chains";
-import { Loader2 } from "lucide-react";
+import { Loader2, Download } from "lucide-react";
 import { isConfiguredAddress } from "@/config/network";
+import en from "@/locales/en.json";
+import hi from "@/locales/hi.json";
 
 interface PublicInvoiceData {
   publicId: string;
@@ -75,6 +77,10 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
     return null;
   });
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [downloadingReceipt, setDownloadingReceipt] = useState(false);
+  const [receiptError, setReceiptError] = useState<string | null>(null);
+
+  const payStrings = (lang === "hi" ? hi : en).pay;
 
   const { address, isConnected, chain } = useAccount();
   const { switchChain } = useSwitchChain();
@@ -152,6 +158,13 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
   const isCancelled = invoice?.status === "CANCELLED";
   const isExpired = invoice?.status === "EXPIRED" || (isCancelledOrExpired && !isCancelled);
   const isTerminalOrDraft = isPaid || isCancelled || isExpired || isDraft;
+
+  const isWaitingConfirmation = effectivePaymentStep === "waiting_confirmation";
+  const hasConfirmedReceiptPayment =
+    invoice !== null &&
+    (invoice.status === "PAID" ||
+      (invoice.status === "PARTIALLY_PAID" && BigInt(invoice.paidAmountUsdc || "0") > 0n));
+  const canDownloadReceipt = !isWaitingConfirmation && hasConfirmedReceiptPayment;
 
   const statusChipStyle = isPaid
     ? { background: "#a4d4c5", color: "#0a0a0a" }
@@ -428,6 +441,109 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
     }
   };
 
+  const handleDownloadReceipt = async () => {
+    if (!invoice || downloadingReceipt) return;
+    setDownloadingReceipt(true);
+    setReceiptError(null);
+
+    const fetchReceiptOnce = async () => {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 30_000);
+      try {
+        const res = await fetch(`/api/pay/${encodeURIComponent(publicId)}/receipt`, {
+          signal: controller.signal,
+        });
+        if (!res.ok) {
+          const err = new Error(`HTTP ${res.status}`) as Error & { retryable?: boolean };
+          err.retryable = res.status >= 500;
+          throw err;
+        }
+        return res;
+      } catch (err: unknown) {
+        if (err && typeof err === "object" && "retryable" in err) {
+          throw err;
+        }
+        const retryErr = (err instanceof Error ? err : new Error(String(err))) as Error & {
+          retryable?: boolean;
+        };
+        retryErr.retryable = true;
+        throw retryErr;
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    };
+
+    try {
+      let res: Response;
+      try {
+        res = await fetchReceiptOnce();
+      } catch (firstErr: unknown) {
+        const isRetryable = Boolean(
+          firstErr &&
+            typeof firstErr === "object" &&
+            "retryable" in firstErr &&
+            (firstErr as { retryable?: boolean }).retryable
+        );
+        if (!isRetryable) throw firstErr;
+        res = await fetchReceiptOnce();
+      }
+
+      const blob = await res.blob();
+      const disposition = res.headers.get("Content-Disposition") || "";
+      const filenameMatch = disposition.match(/filename="([^"]+)"/);
+      const filename = filenameMatch?.[1] || `Receipt-${publicId}.pdf`;
+
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    } catch {
+      setReceiptError(payStrings.downloadReceiptFailed);
+    } finally {
+      setDownloadingReceipt(false);
+    }
+  };
+
+  const renderReceiptDownloadButton = (surface: "dark" | "light") => {
+    const buttonClasses =
+      surface === "dark"
+        ? "bg-[#fffaf0] hover:bg-[#f5f0e0] text-[#0a0a0a]"
+        : "bg-[#0a0a0a] hover:bg-[#1f1f1f] text-[#fffaf0]";
+    const errorClass = surface === "dark" ? "text-[#ffb084]" : "text-[#991b1b]";
+
+    return (
+      <div className="pt-2 flex flex-col items-center gap-2 w-full">
+        <button
+          type="button"
+          data-testid="download-receipt-btn"
+          onClick={handleDownloadReceipt}
+          disabled={downloadingReceipt}
+          className={`inline-flex items-center justify-center gap-2 min-h-[44px] px-5 py-2.5 rounded-full text-xs font-medium cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed transition-colors ${buttonClasses}`}
+        >
+          {downloadingReceipt ? (
+            <Loader2 className="w-4 h-4 animate-spin" />
+          ) : (
+            <Download className="w-4 h-4" />
+          )}
+          <span>
+            {downloadingReceipt
+              ? payStrings.downloadingReceipt
+              : payStrings.downloadReceipt}
+          </span>
+        </button>
+        {receiptError && (
+          <p role="alert" className={`text-xs m-0 ${errorClass}`}>
+            {receiptError}
+          </p>
+        )}
+      </div>
+    );
+  };
+
   if (loading) {
     return (
       <div className="w-full min-h-screen bg-[#fffaf0] text-[#0a0a0a] flex items-center justify-center p-6">
@@ -602,6 +718,19 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
                 {lang === "en" ? "View PaymentRouter on Snowtrace ↗" : "Snowtrace पर PaymentRouter देखें ↗"}
               </a>
             ) : null}
+            {canDownloadReceipt && renderReceiptDownloadButton("dark")}
+          </div>
+        ) : canDownloadReceipt ? (
+          <div
+            data-testid="partial-receipt-notice"
+            className="p-5 rounded-[22px] bg-[#faf5e8] border border-[#0a0a0a] text-center flex flex-col items-center gap-2.5"
+          >
+            <p className="text-xs text-[#3a3a3a] m-0">
+              {lang === "en"
+                ? "Partial payment confirmed on Avalanche Fuji."
+                : "Avalanche Fuji पर आंशिक भुगतान की पुष्टि हो चुकी है।"}
+            </p>
+            {renderReceiptDownloadButton("light")}
           </div>
         ) : isCancelledOrExpired ? (
           <div className="p-6 rounded-[22px] bg-[#fee2e2] border border-[#fecaca] text-[#991b1b] text-center flex flex-col items-center gap-2">

@@ -8,6 +8,10 @@
     "src/app/api/invoices/[id]/receipt/route.ts": {
       "maxDuration": 60,
       "memory": 1024
+    },
+    "src/app/api/pay/[publicId]/receipt/route.ts": {
+      "maxDuration": 60,
+      "memory": 1024
     }
   },
   "crons": [

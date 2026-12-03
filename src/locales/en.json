@@ -176,5 +176,10 @@
     "smartContractsLabel": "Non-custodial smart contracts on Avalanche Fuji",
     "copyright": "© 2026 CryptoDao.",
     "disclaimer": "CryptoDao is a non-custodial payment routing web application. The application never holds, escrows, or takes custody of user funds. All token transfers occur peer-to-peer directly between wallets on Avalanche C-Chain. CryptoDao is a project name. It is not a DAO and has no token or on-chain governance."
+  },
+  "pay": {
+    "downloadReceipt": "Download receipt (PDF)",
+    "downloadingReceipt": "Preparing receipt...",
+    "downloadReceiptFailed": "Could not download receipt, please try again"
   }
 }

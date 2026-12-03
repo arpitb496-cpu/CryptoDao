@@ -176,5 +176,10 @@
     "smartContractsLabel": "Avalanche Fuji पर गैर-कस्टोडियल स्मार्ट अनुबंध",
     "copyright": "© 2026 CryptoDao।",
     "disclaimer": "CryptoDao एक गैर-कस्टोडियल विकेंद्रीकृत भुगतान रूटिंग वेब एप्लिकेशन है। एप्लिकेशन कभी भी उपयोगकर्ता निधि की कस्टडी नहीं रखता है। सभी टोकन स्थानांतरण सीधे वॉलेट के बीच होते हैं। CryptoDao is a project name. It is not a DAO and has no token or on-chain governance."
+  },
+  "pay": {
+    "downloadReceipt": "रसीद डाउनलोड करें (PDF)",
+    "downloadingReceipt": "रसीद तैयार हो रही है...",
+    "downloadReceiptFailed": "रसीद डाउनलोड नहीं हो सकी, कृपया पुनः प्रयास करें"
   }
 }

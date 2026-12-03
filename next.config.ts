@@ -22,6 +22,10 @@ const nextConfig: NextConfig = {
       "./node_modules/playwright-core/**",
       "./node_modules/@sparticuz/chromium/bin/**",
     ],
+    "/api/pay/[publicId]/receipt": [
+      "./node_modules/playwright-core/**",
+      "./node_modules/@sparticuz/chromium/bin/**",
+    ],
   },
   turbopack: {
     resolveAlias: {
