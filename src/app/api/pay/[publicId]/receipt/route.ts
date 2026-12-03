@@ -5,6 +5,7 @@ import { getAuthClientIp } from "@/lib/auth/request-ip";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { evaluateInvoiceStatus } from "@/lib/invoice-utils";
 import { generateReceiptPdfBuffer } from "@/lib/pdf/generate-invoice-pdf";
+import { buildReceiptPdfEventFields } from "@/lib/pay/partial-payment";
 
 export const dynamic = "force-dynamic";
 
@@ -48,7 +49,11 @@ export async function GET(
         },
         paymentEvents: {
           where: { invalidatedAt: null },
-          orderBy: { confirmedAt: "asc" },
+          orderBy: [
+            { blockNumber: "asc" },
+            { logIndex: "asc" },
+            { confirmedAt: "asc" },
+          ],
           select: {
             txHash: true,
             payerAddress: true,
@@ -69,7 +74,13 @@ export async function GET(
       invoice.status === InvoiceStatus.PAID ||
       invoice.status === InvoiceStatus.PARTIALLY_PAID;
 
-    if (!hasConfirmedStatus || validPaymentEvents.length === 0) {
+    const {
+      confirmedTotalUsdc,
+      paymentEvents,
+      pendingPaymentEvents,
+    } = buildReceiptPdfEventFields(validPaymentEvents, invoice.paidAmountUsdc);
+
+    if (!hasConfirmedStatus || validPaymentEvents.length === 0 || paymentEvents.length === 0) {
       return NextResponse.json({ error: "Not found" }, { status: 404 });
     }
 
@@ -84,16 +95,11 @@ export async function GET(
       merchantDisplayName: invoice.merchant.businessName || invoice.merchant.displayName,
       merchantWallet: invoice.merchant.walletAddress,
       totalInvoiceAmountUsdc: invoice.amountUsdc,
-      totalPaidAmountUsdc: invoice.paidAmountUsdc,
+      totalPaidAmountUsdc: confirmedTotalUsdc,
       status,
       createdAt: invoice.createdAt,
-      paymentEvents: validPaymentEvents.map((pe) => ({
-        txHash: pe.txHash,
-        payerAddress: pe.payerAddress,
-        amountUsdc: pe.amountUsdc,
-        blockNumber: pe.blockNumber,
-        confirmedAt: pe.confirmedAt,
-      })),
+      paymentEvents,
+      ...(pendingPaymentEvents.length > 0 ? { pendingPaymentEvents } : {}),
     });
 
     const safeInvoiceNum = invoice.invoiceNumber.replace(/[^a-zA-Z0-9._-]/g, "_");

@@ -3,6 +3,7 @@ import { prisma } from "@/lib/db";
 import { evaluateInvoiceStatus } from "@/lib/invoice-utils";
 import { CURRENT_NETWORK, isConfiguredAddress } from "@/config/network";
 import { checkRateLimit } from "@/lib/rate-limit";
+import { computePayPublicAmounts } from "@/lib/pay/partial-payment";
 
 export async function GET(
   req: NextRequest,
@@ -45,6 +46,12 @@ export async function GET(
             unitAmountUsdc: true,
           },
         },
+        paymentEvents: {
+          where: { invalidatedAt: null },
+          select: {
+            amountUsdc: true,
+          },
+        },
       },
     });
 
@@ -55,7 +62,20 @@ export async function GET(
     const currentStatus = evaluateInvoiceStatus(invoice.status, invoice.dueDate);
     const amountUsdc = invoice.amountUsdc;
     const paidAmountUsdc = invoice.paidAmountUsdc;
-    const remainingUsdc = amountUsdc > paidAmountUsdc ? amountUsdc - paidAmountUsdc : 0n;
+    const nonInvalidatedEventsSum = invoice.paymentEvents.reduce(
+      (sum, ev) => sum + ev.amountUsdc,
+      0n
+    );
+    const {
+      remainingUsdc,
+      pendingPaidUsdc,
+      hasPendingPayment,
+      payableRemainingUsdc,
+    } = computePayPublicAmounts({
+      amountUsdc,
+      paidAmountUsdc,
+      nonInvalidatedEventsSum,
+    });
 
     // Return strictly sanitized fields — NO internal database IDs, NO clientEmail, NO PII
     return NextResponse.json({
@@ -67,6 +87,9 @@ export async function GET(
       amountUsdc: amountUsdc.toString(),
       paidAmountUsdc: paidAmountUsdc.toString(),
       remainingUsdc: remainingUsdc.toString(),
+      pendingPaidUsdc: pendingPaidUsdc.toString(),
+      hasPendingPayment,
+      payableRemainingUsdc: payableRemainingUsdc.toString(),
       dueDate: invoice.dueDate.toISOString(),
       status: currentStatus,
       merchant: {

@@ -1,5 +1,34 @@
 import { USDC_UNIT } from "@/config/constants";
 
+function decomposeMicroUsdc(microAmount: bigint | number | string) {
+  const bigVal = typeof microAmount === "bigint" ? microAmount : BigInt(microAmount);
+  const isNegative = bigVal < 0n;
+  const absVal = isNegative ? -bigVal : bigVal;
+
+  const whole = absVal / USDC_UNIT;
+  const fracPadded = (absVal % USDC_UNIT).toString().padStart(6, "0");
+
+  let end = fracPadded.length;
+  while (end > 2 && fracPadded[end - 1] === "0") {
+    end--;
+  }
+
+  return {
+    sign: isNegative ? "-" : "",
+    wholeStr: whole.toString(),
+    fracStr: fracPadded.slice(0, end),
+  };
+}
+
+/**
+ * Converts micro-USDC integer (6 decimals) into an ungrouped ASCII decimal string
+ * without thousands commas (always 2..6 decimals), suitable for CSV exports and inputs.
+ */
+export function formatMicroUsdcPlain(microAmount: bigint | number | string): string {
+  const { sign, wholeStr, fracStr } = decomposeMicroUsdc(microAmount);
+  return `${sign}${wholeStr}.${fracStr}`;
+}
+
 /**
  * Converts micro-USDC integer (6 decimals) into a display string with thousands
  * separators, always at least 2 decimals and up to 6 decimals with trailing zeros
@@ -7,21 +36,9 @@ import { USDC_UNIT } from "@/config/constants";
  * Uses pure bigint arithmetic with zero floating-point math.
  */
 export function formatMicroUsdc(microAmount: bigint | number | string): string {
-  const bigVal = typeof microAmount === "bigint" ? microAmount : BigInt(microAmount);
-  const isNegative = bigVal < 0n;
-  const absVal = isNegative ? -bigVal : bigVal;
-
-  const whole = absVal / USDC_UNIT;
-  const fraction = absVal % USDC_UNIT;
-  const fracPadded = fraction.toString().padStart(6, "0");
-
-  let end = fracPadded.length;
-  while (end > 2 && fracPadded[end - 1] === "0") {
-    end--;
-  }
-
-  const formattedWhole = whole.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
-  return `${isNegative ? "-" : ""}${formattedWhole}.${fracPadded.slice(0, end)}`;
+  const { sign, wholeStr, fracStr } = decomposeMicroUsdc(microAmount);
+  const formattedWhole = wholeStr.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return `${sign}${formattedWhole}.${fracStr}`;
 }
 
 /**
@@ -86,12 +103,5 @@ export function formatMicroUsdcForInput(microAmount: bigint): string {
     return "0.00";
   }
 
-  const whole = microAmount / USDC_UNIT;
-  const frac = (microAmount % USDC_UNIT).toString().padStart(6, "0");
-  let end = frac.length;
-  while (end > 2 && frac[end - 1] === "0") {
-    end--;
-  }
-
-  return `${whole.toString()}.${frac.slice(0, end)}`;
+  return formatMicroUsdcPlain(microAmount);
 }

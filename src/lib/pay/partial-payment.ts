@@ -101,13 +101,151 @@ export function isInvoicePayableStatus(status: string, remainingUsdc: bigint): b
   return (status === "SENT" || status === "PARTIALLY_PAID") && remainingUsdc > 0n;
 }
 
+export interface PayPublicAmounts {
+  remainingUsdc: bigint;
+  pendingPaidUsdc: bigint;
+  hasPendingPayment: boolean;
+  payableRemainingUsdc: bigint;
+  overpaidUsdc: bigint;
+}
+
+/**
+ * Computes remaining, unconfirmed-pending, payable-remaining, and overpaid micro-USDC amounts
+ * from stored invoice totals and non-invalidated PaymentEvent sums (without RPC calls).
+ */
+export function computePayPublicAmounts(params: {
+  amountUsdc: bigint;
+  paidAmountUsdc: bigint;
+  nonInvalidatedEventsSum: bigint;
+}): PayPublicAmounts {
+  const { amountUsdc, paidAmountUsdc, nonInvalidatedEventsSum } = params;
+  const remainingUsdc = amountUsdc > paidAmountUsdc ? amountUsdc - paidAmountUsdc : 0n;
+  const pendingPaidUsdc =
+    nonInvalidatedEventsSum > paidAmountUsdc
+      ? nonInvalidatedEventsSum - paidAmountUsdc
+      : 0n;
+  const hasPendingPayment = pendingPaidUsdc > 0n;
+  const accountedUsdc = paidAmountUsdc + pendingPaidUsdc;
+  const payableRemainingUsdc =
+    amountUsdc > accountedUsdc ? amountUsdc - accountedUsdc : 0n;
+  const overpaidUsdc = paidAmountUsdc > amountUsdc ? paidAmountUsdc - amountUsdc : 0n;
+
+  return {
+    remainingUsdc,
+    pendingPaidUsdc,
+    hasPendingPayment,
+    payableRemainingUsdc,
+    overpaidUsdc,
+  };
+}
+
+/**
+ * Partitions non-invalidated payment events (ordered oldest-block-first) into those counted
+ * inside `paidAmountUsdc` (Settled Payments) vs newer uncounted events (Pending confirmation).
+ */
+export function partitionReceiptPaymentEvents<T extends { amountUsdc: bigint }>(
+  events: readonly T[],
+  paidAmountUsdc: bigint
+): {
+  confirmedEvents: T[];
+  pendingEvents: T[];
+  confirmedTotalUsdc: bigint;
+  pendingTotalUsdc: bigint;
+} {
+  const confirmedEvents: T[] = [];
+  const pendingEvents: T[] = [];
+  let confirmedTotalUsdc = 0n;
+  let pendingTotalUsdc = 0n;
+  let hitPending = false;
+
+  for (const ev of events) {
+    if (!hitPending && confirmedTotalUsdc + ev.amountUsdc <= paidAmountUsdc) {
+      confirmedEvents.push(ev);
+      confirmedTotalUsdc += ev.amountUsdc;
+    } else {
+      hitPending = true;
+      pendingEvents.push(ev);
+      pendingTotalUsdc += ev.amountUsdc;
+    }
+  }
+
+  return {
+    confirmedEvents,
+    pendingEvents,
+    confirmedTotalUsdc,
+    pendingTotalUsdc,
+  };
+}
+
+export interface ReceiptEventShape {
+  txHash: string;
+  payerAddress: string;
+  amountUsdc: bigint;
+  blockNumber: bigint | string;
+  confirmedAt: Date | string;
+}
+
+/**
+ * Formats and partitions chronological non-invalidated PaymentEvents into confirmed vs
+ * pending-confirmation receipt rows so both public and merchant receipts stay consistent.
+ */
+export function buildReceiptPdfEventFields<T extends ReceiptEventShape>(
+  events: readonly T[],
+  paidAmountUsdc: bigint
+): {
+  confirmedTotalUsdc: bigint;
+  paymentEvents: ReceiptEventShape[];
+  pendingPaymentEvents: ReceiptEventShape[];
+} {
+  const { confirmedEvents, pendingEvents, confirmedTotalUsdc } =
+    partitionReceiptPaymentEvents(events, paidAmountUsdc);
+  const mapRow = (pe: T): ReceiptEventShape => ({
+    txHash: pe.txHash,
+    payerAddress: pe.payerAddress,
+    amountUsdc: pe.amountUsdc,
+    blockNumber: pe.blockNumber,
+    confirmedAt: pe.confirmedAt,
+  });
+  return {
+    confirmedTotalUsdc,
+    paymentEvents: confirmedEvents.map(mapRow),
+    pendingPaymentEvents: pendingEvents.map(mapRow),
+  };
+}
+
+export type PendingTxChainProbe =
+  | { state: "receipt_reverted" }
+  | { state: "receipt_success" }
+  | { state: "pending_in_mempool" }
+  | { state: "not_found" }
+  | { state: "rpc_error" };
+
+/**
+ * Only allows manually clearing a localStorage pending tx lock when the on-chain tx
+ * reverted or does not exist on chain. Blocks clearing while pending or already succeeded.
+ */
+export function evaluatePendingTxClearEligibility(probe: PendingTxChainProbe): {
+  allowClear: boolean;
+  reason: PendingTxChainProbe["state"];
+} {
+  const allowClear =
+    probe.state === "receipt_reverted" || probe.state === "not_found";
+  return { allowClear, reason: probe.state };
+}
+
 export type FreshnessCheckResult =
-  | { ok: true; freshRemainingUsdc: bigint; freshPaidAmountUsdc: bigint }
+  | {
+      ok: true;
+      freshRemainingUsdc: bigint;
+      freshPayableRemainingUsdc: bigint;
+      freshPaidAmountUsdc: bigint;
+    }
   | {
       ok: false;
-      kind: "already_paid" | "not_payable" | "stale_remaining";
+      kind: "already_paid" | "pending_confirmation" | "not_payable" | "stale_remaining";
       status: string;
       freshRemainingUsdc: bigint;
+      freshPayableRemainingUsdc: bigint;
     };
 
 /**
@@ -119,9 +257,21 @@ export function evaluatePreSubmitFreshness(params: {
   freshStatus: string;
   freshRemainingUsdc: string | bigint;
   freshPaidAmountUsdc: string | bigint;
+  freshPendingPaidUsdc?: string | bigint;
+  freshHasPendingPayment?: boolean;
+  freshPayableRemainingUsdc?: string | bigint;
 }): FreshnessCheckResult {
   const freshRemaining = BigInt(params.freshRemainingUsdc);
   const freshPaid = BigInt(params.freshPaidAmountUsdc);
+  const freshPending =
+    params.freshPendingPaidUsdc !== undefined ? BigInt(params.freshPendingPaidUsdc) : 0n;
+  const freshHasPending = params.freshHasPendingPayment ?? freshPending > 0n;
+  const freshPayableRemaining =
+    params.freshPayableRemainingUsdc !== undefined
+      ? BigInt(params.freshPayableRemainingUsdc)
+      : freshRemaining > freshPending
+        ? freshRemaining - freshPending
+        : 0n;
 
   if (isInvoiceCompletedStatus(params.freshStatus, freshRemaining)) {
     return {
@@ -129,30 +279,44 @@ export function evaluatePreSubmitFreshness(params: {
       kind: "already_paid",
       status: params.freshStatus,
       freshRemainingUsdc: freshRemaining,
+      freshPayableRemainingUsdc: 0n,
     };
   }
 
-  if (!isInvoicePayableStatus(params.freshStatus, freshRemaining)) {
+  if (freshHasPending) {
+    return {
+      ok: false,
+      kind: "pending_confirmation",
+      status: params.freshStatus,
+      freshRemainingUsdc: freshRemaining,
+      freshPayableRemainingUsdc: freshPayableRemaining,
+    };
+  }
+
+  if (!isInvoicePayableStatus(params.freshStatus, freshPayableRemaining)) {
     return {
       ok: false,
       kind: "not_payable",
       status: params.freshStatus,
       freshRemainingUsdc: freshRemaining,
+      freshPayableRemainingUsdc: freshPayableRemaining,
     };
   }
 
-  if (params.selectedMicro > freshRemaining) {
+  if (params.selectedMicro > freshPayableRemaining) {
     return {
       ok: false,
       kind: "stale_remaining",
       status: params.freshStatus,
       freshRemainingUsdc: freshRemaining,
+      freshPayableRemainingUsdc: freshPayableRemaining,
     };
   }
 
   return {
     ok: true,
     freshRemainingUsdc: freshRemaining,
+    freshPayableRemainingUsdc: freshPayableRemaining,
     freshPaidAmountUsdc: freshPaid,
   };
 }
@@ -163,41 +327,93 @@ export type PollingOutcome =
   | { outcome: "pending" };
 
 /**
- * Determines whether a `/report` confirmation response finishes as full settlement,
- * partial settlement (keeping pay UI open for remaining balance), or still pending.
+ * Determines whether a `/report` confirmation response settles THIS submitted tx as full or
+ * partial settlement. Stays `"pending"` while `txConfirmed !== true`, and for `"PARTIALLY_PAID"`
+ * requires `paidAmountUsdc` to increase above `baselinePaidUsdc` so an earlier partial status
+ * never prematurely unlocks the pay button for a subsequent payment.
  */
 export function evaluateReportConfirmation(params: {
   reportStatus: string;
   freshRemainingUsdc: bigint;
+  txConfirmed?: boolean;
+  freshPaidAmountUsdc?: bigint;
+  baselinePaidUsdc?: bigint | null;
 }): PollingOutcome {
-  if (params.reportStatus === "PAID" || params.freshRemainingUsdc === 0n) {
-    return { outcome: "paid_full" };
+  if (params.txConfirmed === false) {
+    return { outcome: "pending" };
   }
-  if (params.reportStatus === "PARTIALLY_PAID" && params.freshRemainingUsdc > 0n) {
+
+  const paidIncreased =
+    params.baselinePaidUsdc === undefined ||
+    params.baselinePaidUsdc === null ||
+    (params.freshPaidAmountUsdc !== undefined &&
+      params.freshPaidAmountUsdc > params.baselinePaidUsdc);
+
+  // When txConfirmed is omitted by older callers, preserve legacy PAID check;
+  // when txConfirmed is true, PAID also requires txConfirmed === true above,
+  // while PARTIALLY_PAID always requires paidIncreased (or PAID status).
+  if (
+    params.reportStatus === "PAID" &&
+    (params.txConfirmed === true || params.freshRemainingUsdc === 0n)
+  ) {
+    if (
+      params.txConfirmed === true ||
+      paidIncreased
+    ) {
+      return { outcome: "paid_full" };
+    }
+    return { outcome: "pending" };
+  }
+
+  if (
+    params.txConfirmed === true &&
+    params.reportStatus === "PARTIALLY_PAID" &&
+    paidIncreased &&
+    params.freshRemainingUsdc > 0n
+  ) {
     return { outcome: "paid_partial", remainingUsdc: params.freshRemainingUsdc };
   }
+
+  if (
+    params.txConfirmed === undefined &&
+    params.reportStatus === "PARTIALLY_PAID" &&
+    paidIncreased &&
+    params.freshRemainingUsdc > 0n
+  ) {
+    return { outcome: "paid_partial", remainingUsdc: params.freshRemainingUsdc };
+  }
+
   return { outcome: "pending" };
 }
 
 /**
  * Determines whether a fallback `GET /api/pay/[publicId]` poll confirms full or new partial settlement.
- * Requires `paidAmountUsdc > baselinePaidUsdc` for `PARTIALLY_PAID` so an already-partially-paid invoice
- * does not prematurely clear a second in-flight payment before its tx lands.
+ * Requires `paidAmountUsdc > baselinePaidUsdc` and no pending unconfirmed payment so a second
+ * in-flight payment never prematurely unlocks before its tx confirms on chain.
  */
 export function evaluatePollInvoiceConfirmation(params: {
   status: string;
   remainingUsdc: bigint;
   paidAmountUsdc: bigint;
   baselinePaidUsdc: bigint | null;
+  hasPendingPayment?: boolean;
 }): PollingOutcome {
+  if (params.hasPendingPayment) {
+    return { outcome: "pending" };
+  }
+  const paidIncreased =
+    params.baselinePaidUsdc !== null &&
+    params.paidAmountUsdc > params.baselinePaidUsdc;
   if (isInvoiceCompletedStatus(params.status, params.remainingUsdc)) {
-    return { outcome: "paid_full" };
+    if (params.baselinePaidUsdc === null || paidIncreased) {
+      return { outcome: "paid_full" };
+    }
+    return { outcome: "pending" };
   }
   if (
     params.status === "PARTIALLY_PAID" &&
     params.remainingUsdc > 0n &&
-    params.baselinePaidUsdc !== null &&
-    params.paidAmountUsdc > params.baselinePaidUsdc
+    paidIncreased
   ) {
     return { outcome: "paid_partial", remainingUsdc: params.remainingUsdc };
   }
@@ -272,8 +488,12 @@ export function formatPartialAmountErrorMessage(params: {
 
 export interface PayViewModelInput {
   status: string | null;
+  amountUsdc?: bigint;
   paidAmountUsdc: bigint;
   remainingUsdc: bigint;
+  payableRemainingUsdc?: bigint;
+  hasPendingPayment?: boolean;
+  pendingPaidUsdc?: bigint;
   payAmountInput: string;
   paymentStep: PayStep;
   pendingTxHash: string | null;
@@ -290,8 +510,12 @@ export interface PayViewModelInput {
 export function derivePayViewModel(input: PayViewModelInput) {
   const {
     status,
+    amountUsdc,
     paidAmountUsdc,
     remainingUsdc,
+    payableRemainingUsdc,
+    hasPendingPayment = false,
+    pendingPaidUsdc = 0n,
     payAmountInput,
     paymentStep,
     pendingTxHash,
@@ -312,10 +536,16 @@ export function derivePayViewModel(input: PayViewModelInput) {
   const isDraft = status === "DRAFT";
   const isAlreadyPaid =
     hasInvoice && isInvoiceCompletedStatus(status, remainingUsdc);
+  const isServerPending = hasPendingPayment || pendingPaidUsdc > 0n;
+  const effectivePayableRemaining = payableRemainingUsdc ?? remainingUsdc;
+  const overpaidUsdc =
+    amountUsdc !== undefined && paidAmountUsdc > amountUsdc
+      ? paidAmountUsdc - amountUsdc
+      : 0n;
 
   const amountValidation = validatePartialPaymentAmount({
     input: payAmountInput,
-    remainingUsdc,
+    remainingUsdc: effectivePayableRemaining,
     userBalance,
     checkBalance: hasBalanceLoaded,
   });
@@ -325,10 +555,11 @@ export function derivePayViewModel(input: PayViewModelInput) {
   const hasInsufficientBalance =
     hasBalanceLoaded && selectedMicro !== null && selectedMicro > userBalance;
 
+  const hasPendingLock = Boolean(pendingTxHash) || isServerPending;
   const effectivePaymentStep: PayStep =
-    pendingTxHash && !isAlreadyPaid ? "waiting_confirmation" : paymentStep;
+    hasPendingLock && !isAlreadyPaid ? "waiting_confirmation" : paymentStep;
   const isAmountLocked =
-    effectivePaymentStep !== "idle" || !!pendingTxHash || isCheckingFreshness;
+    effectivePaymentStep !== "idle" || hasPendingLock || isCheckingFreshness;
 
   const isPaid =
     isAlreadyPaid || status === "PAID" || effectivePaymentStep === "confirmed";
@@ -355,7 +586,7 @@ export function derivePayViewModel(input: PayViewModelInput) {
   const step3Active = step2Done && !step3Done;
 
   const showTotalPaidCard = isPaid;
-  const showPartialBreakdown = !isPaid && paidAmountUsdc > 0n;
+  const showPartialBreakdown = !isPaid && (paidAmountUsdc > 0n || isServerPending);
 
   return {
     hasBalanceLoaded,
@@ -364,6 +595,10 @@ export function derivePayViewModel(input: PayViewModelInput) {
     isCancelledOrExpired,
     isDraft,
     isAlreadyPaid,
+    isServerPending,
+    hasPendingLock,
+    effectivePayableRemaining,
+    overpaidUsdc,
     amountValidation,
     selectedMicro,
     validSelectedMicro,

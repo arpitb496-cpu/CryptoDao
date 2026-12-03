@@ -4,6 +4,7 @@ import { requireAuthenticatedMerchant, assertInvoiceOwnership } from "@/lib/auth
 import { prisma } from "@/lib/db";
 import { generateReceiptPdfBuffer } from "@/lib/pdf/generate-invoice-pdf";
 import { evaluateInvoiceStatus } from "@/lib/invoice-utils";
+import { buildReceiptPdfEventFields } from "@/lib/pay/partial-payment";
 import { checkRateLimit } from "@/lib/rate-limit";
 
 export const dynamic = "force-dynamic";
@@ -31,7 +32,12 @@ export async function GET(
       include: {
         merchant: true,
         paymentEvents: {
-          orderBy: { confirmedAt: "asc" },
+          where: { invalidatedAt: null },
+          orderBy: [
+            { blockNumber: "asc" },
+            { logIndex: "asc" },
+            { confirmedAt: "asc" },
+          ],
         },
       },
     });
@@ -52,6 +58,11 @@ export async function GET(
 
     const status = evaluateInvoiceStatus(invoice.status, invoice.dueDate);
     const receiptNumber = `REC-${invoice.invoiceNumber.replace(/^INV-/, "")}`;
+    const {
+      confirmedTotalUsdc,
+      paymentEvents,
+      pendingPaymentEvents,
+    } = buildReceiptPdfEventFields(invoice.paymentEvents, invoice.paidAmountUsdc);
 
     const pdfBuffer = await generateReceiptPdfBuffer({
       invoiceNumber: invoice.invoiceNumber,
@@ -61,16 +72,11 @@ export async function GET(
       merchantDisplayName: invoice.merchant.businessName || invoice.merchant.displayName,
       merchantWallet: invoice.merchant.walletAddress,
       totalInvoiceAmountUsdc: invoice.amountUsdc,
-      totalPaidAmountUsdc: invoice.paidAmountUsdc,
+      totalPaidAmountUsdc: confirmedTotalUsdc,
       status,
       createdAt: invoice.createdAt,
-      paymentEvents: invoice.paymentEvents.map((pe) => ({
-        txHash: pe.txHash,
-        payerAddress: pe.payerAddress,
-        amountUsdc: pe.amountUsdc,
-        blockNumber: pe.blockNumber,
-        confirmedAt: pe.confirmedAt,
-      })),
+      paymentEvents,
+      ...(pendingPaymentEvents.length > 0 ? { pendingPaymentEvents } : {}),
     });
 
     return new Response(new Uint8Array(pdfBuffer), {
@@ -78,7 +84,7 @@ export async function GET(
       headers: {
         "Content-Type": "application/pdf",
         "Content-Disposition": `attachment; filename="${receiptNumber}.pdf"`,
-        "Cache-Control": "private, max-age=60",
+        "Cache-Control": "private, no-store",
       },
     });
   } catch (err: unknown) {

@@ -502,22 +502,20 @@ export interface ReceiptPdfData {
     blockNumber: bigint | string;
     confirmedAt: Date | string;
   }>;
+  pendingPaymentEvents?: Array<{
+    txHash: string;
+    payerAddress: string;
+    amountUsdc: bigint;
+    blockNumber: bigint | string;
+    confirmedAt: Date | string;
+  }>;
 }
 
-export async function buildReceiptHtml(data: ReceiptPdfData): Promise<string> {
-  const fontRegular = NOTO_SANS_DEVANAGARI_REGULAR_BASE64;
-  const fontBold = NOTO_SANS_DEVANAGARI_BOLD_BASE64;
-  const brandLogoDataUri = getBrandLogoDataUri();
-
-  const totalPaidFormatted = formatUsdc(data.totalPaidAmountUsdc);
-
-  const primaryTxHash = data.paymentEvents[0]?.txHash || "";
-  const explorerTxUrl = primaryTxHash
-    ? `${CURRENT_NETWORK.explorerUrl}/tx/${primaryTxHash}`
-    : `${CURRENT_NETWORK.explorerUrl}/address/${CURRENT_NETWORK.routerAddress || ""}`;
-  const qrDataUri = await QRCode.toDataURL(explorerTxUrl, { width: 140, margin: 1 });
-
-  const paymentRows = data.paymentEvents
+function renderReceiptPaymentRows(
+  events: ReceiptPdfData["paymentEvents"],
+  amountColor: string
+): string {
+  return events
     .map(
       (ev) => `
     <tr>
@@ -530,13 +528,71 @@ export async function buildReceiptHtml(data: ReceiptPdfData): Promise<string> {
       <td style="font-size: 11px;">
         ${escapeHtml(formatUnambiguousDate(ev.confirmedAt, "en"))}
       </td>
-      <td style="font-size: 11px; text-align: right; font-family: monospace; font-weight: bold; color: #059669;">
+      <td style="font-size: 11px; text-align: right; font-family: monospace; font-weight: bold; color: ${amountColor};">
         +${formatUsdc(ev.amountUsdc)} USDC
       </td>
     </tr>
   `
     )
     .join("");
+}
+
+export async function buildReceiptHtml(data: ReceiptPdfData): Promise<string> {
+  const fontRegular = NOTO_SANS_DEVANAGARI_REGULAR_BASE64;
+  const fontBold = NOTO_SANS_DEVANAGARI_BOLD_BASE64;
+  const brandLogoDataUri = getBrandLogoDataUri();
+
+  const settledSum = data.paymentEvents.reduce((sum, ev) => sum + ev.amountUsdc, 0n);
+  const totalPaidUsdc =
+    data.paymentEvents.length > 0 ? settledSum : data.totalPaidAmountUsdc;
+  const totalPaidFormatted = formatUsdc(totalPaidUsdc);
+  const overpaidUsdc =
+    totalPaidUsdc > data.totalInvoiceAmountUsdc
+      ? totalPaidUsdc - data.totalInvoiceAmountUsdc
+      : 0n;
+
+  const pendingEvents = data.pendingPaymentEvents ?? [];
+  const primaryTxHash =
+    data.paymentEvents[0]?.txHash || pendingEvents[0]?.txHash || "";
+  const explorerTxUrl = primaryTxHash
+    ? `${CURRENT_NETWORK.explorerUrl}/tx/${primaryTxHash}`
+    : `${CURRENT_NETWORK.explorerUrl}/address/${CURRENT_NETWORK.routerAddress || ""}`;
+  const qrDataUri = await QRCode.toDataURL(explorerTxUrl, { width: 140, margin: 1 });
+
+  const paymentRows =
+    data.paymentEvents.length > 0
+      ? renderReceiptPaymentRows(data.paymentEvents, "#059669")
+      : `<tr><td colspan="4" style="font-size: 11px; color: #64748b; text-align: center;">No confirmed settlements recorded yet.</td></tr>`;
+
+  const pendingRows =
+    pendingEvents.length > 0
+      ? renderReceiptPaymentRows(pendingEvents, "#b45309")
+      : "";
+  const pendingSectionHtml =
+    pendingEvents.length > 0
+      ? `
+  <div style="margin-top: 20px; margin-bottom: 12px; padding: 12px 14px; border: 1px solid #fcd34d; background: #fffbeb; border-radius: 8px;">
+    <div style="font-weight: bold; font-size: 12px; color: #92400e; margin-bottom: 4px;">
+      PENDING CONFIRMATION / पुष्टि लंबित
+    </div>
+    <div style="font-size: 11px; color: #92400e; margin-bottom: 10px;">
+      Pending confirmation — excluded from Total Paid below until ${getRequiredConfirmations()} on-chain confirmations complete.
+    </div>
+    <table style="margin-bottom: 0; background: #ffffff;">
+      <thead>
+        <tr>
+          <th>Tx Hash / लेनदेन</th>
+          <th>Payer / भुगतानकर्ता</th>
+          <th>Date / दिनांक</th>
+          <th style="text-align: right;">Amount / राशि</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${pendingRows}
+      </tbody>
+    </table>
+  </div>`
+      : "";
 
   const html = `<!DOCTYPE html>
 <html lang="en">
@@ -798,11 +854,16 @@ export async function buildReceiptHtml(data: ReceiptPdfData): Promise<string> {
       <span>Invoice Amount:</span>
       <span style="font-family: monospace;">${formatUsdc(data.totalInvoiceAmountUsdc)} USDC</span>
     </div>
+    ${overpaidUsdc > 0n ? `<div class="summary-row" style="color: #b45309; font-weight: 600;">
+      <span>Overpayment Notice:</span>
+      <span style="font-family: monospace;">Overpaid by ${formatUsdc(overpaidUsdc)} USDC</span>
+    </div>` : ""}
     <div class="summary-row total">
       <span>Total Paid:</span>
       <span style="font-family: monospace; color: #059669;">${totalPaidFormatted} USDC</span>
     </div>
   </div>
+  ${pendingSectionHtml}
 
   <div style="margin-top: 16px;">
     <div class="confirmed-seal">
