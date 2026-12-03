@@ -101,11 +101,15 @@ async function launchChromium() {
 }
 
 export async function buildInvoiceHtml(data: InvoicePdfData): Promise<string> {
+  const isPaid = data.status === "PAID";
   const baseUrl = getAppBaseUrl();
   const payUrl = `${baseUrl}/pay/${encodeURIComponent(data.publicId)}`;
-  const qrDataUrl = await QRCode.toDataURL(payUrl, { width: 140, margin: 1 });
+  const qrDataUrl = isPaid ? "" : await QRCode.toDataURL(payUrl, { width: 140, margin: 1 });
   const brandLogoDataUri = getBrandLogoDataUri();
 
+  const totalLabel = isPaid
+    ? "TOTAL PAID / कुल भुगतान"
+    : "TOTAL DUE / कुल देय राशि";
   const totalUsdcFormatted = formatUsdc(data.amountUsdc);
 
   const formattedDueDate = formatUnambiguousDate(data.dueDate, "en");
@@ -400,12 +404,16 @@ export async function buildInvoiceHtml(data: InvoicePdfData): Promise<string> {
   <div class="totals-wrap">
     <div class="totals-box">
       <div class="total-grand">
-        <span class="total-grand-label">TOTAL DUE / कुल देय राशि</span>
+        <span class="total-grand-label">${totalLabel}</span>
         <span class="total-grand-amount">${totalUsdcFormatted} USDC</span>
       </div>
     </div>
   </div>
 
+  ${
+    isPaid
+      ? ""
+      : `
   <div class="pay-card">
     <img src="${qrDataUrl}" alt="Payment QR Code" class="qr-img" />
     <div>
@@ -418,6 +426,8 @@ export async function buildInvoiceHtml(data: InvoicePdfData): Promise<string> {
       </div>
     </div>
   </div>
+  `
+  }
 
   ${
     data.notes
