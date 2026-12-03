@@ -1,6 +1,6 @@
 import { MIN_INVOICE_AMOUNT_USDC } from "@/config/constants";
 import {
-  formatExactMicroUsdcDisplay,
+  formatUsdc,
   parseStrictUsdcInput,
   STRICT_USDC_INPUT_REGEX,
 } from "@/lib/currency";
@@ -222,6 +222,16 @@ export interface PartialErrorStrings {
 }
 
 /**
+ * Maps raw invoice status enum values to localized human-readable badge labels.
+ */
+export function formatInvoiceStatusLabel(
+  status: string,
+  labels: Record<string, string>
+): string {
+  return labels[status] ?? status;
+}
+
+/**
  * Formats a localized inline error message for a partial-payment validation failure.
  */
 export function formatPartialAmountErrorMessage(params: {
@@ -245,17 +255,17 @@ export function formatPartialAmountErrorMessage(params: {
     case "below_minimum":
       return strings.errBelowMinimum.replace(
         "{amount}",
-        formatExactMicroUsdcDisplay(minPayMicro)
+        formatUsdc(minPayMicro)
       );
     case "exceeds_remaining":
       return strings.errExceedsRemaining.replace(
         "{amount}",
-        formatExactMicroUsdcDisplay(remainingUsdc)
+        formatUsdc(remainingUsdc)
       );
     case "exceeds_balance":
       return strings.errExceedsBalance.replace(
         "{amount}",
-        formatExactMicroUsdcDisplay(userBalance)
+        formatUsdc(userBalance)
       );
   }
 }

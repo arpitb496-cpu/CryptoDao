@@ -200,6 +200,14 @@
     "errExceedsBalance": "Amount exceeds your wallet balance ({amount} USDC).",
     "errStaleRemaining": "Remaining balance updated to {amount} USDC. Please adjust your amount and try again.",
     "errInvoiceNotPayable": "This invoice is no longer payable ({status}).",
-    "errRefreshFailed": "Could not confirm latest invoice status. Please refresh and try again."
+    "errRefreshFailed": "Could not confirm latest invoice status. Please refresh and try again.",
+    "statusLabels": {
+      "DRAFT": "Draft",
+      "SENT": "Sent",
+      "PARTIALLY_PAID": "Partially paid",
+      "PAID": "Paid",
+      "EXPIRED": "Expired",
+      "CANCELLED": "Cancelled"
+    }
   }
 }

@@ -1,7 +1,8 @@
 import { describe, it, expect, vi } from "vitest";
 import {
-  formatExactMicroUsdcDisplay,
+  formatMicroUsdc,
   formatMicroUsdcForInput,
+  formatUsdc,
   parseStrictUsdcInput,
 } from "@/lib/currency";
 import {
@@ -11,12 +12,14 @@ import {
   evaluatePreSubmitFreshness,
   evaluateReportConfirmation,
   executePayApprovalAndTransfer,
+  formatInvoiceStatusLabel,
   formatPartialAmountErrorMessage,
   getMinPartialPayMicro,
   isInvoiceCompletedStatus,
   isInvoicePayableStatus,
   validatePartialPaymentAmount,
 } from "@/lib/pay/partial-payment";
+import { buildReceiptHtml } from "@/lib/pdf/generate-invoice-pdf";
 import en from "@/locales/en.json";
 import hi from "@/locales/hi.json";
 
@@ -188,7 +191,7 @@ describe("Partial payment validation & bigint helpers", () => {
     ).toBe("invalid_format");
   });
 
-  it("formats input and display values in pure bigint without commas in input strings", () => {
+  it("formats input and shared micro-USDC display values in pure bigint without truncation or float math", () => {
     const amounts = [1n, 10_000n, 1_000_000n, 1_234_567n, 1_250_000_000n];
     for (const micro of amounts) {
       const inputStr = formatMicroUsdcForInput(micro);
@@ -196,8 +199,20 @@ describe("Partial payment validation & bigint helpers", () => {
       expect(parseStrictUsdcInput(inputStr)).toBe(micro);
     }
 
-    expect(formatExactMicroUsdcDisplay(1_250_000_000n)).toBe("1,250.00");
-    expect(formatExactMicroUsdcDisplay(1_123_456n)).toBe("1.123456");
+    expect(formatUsdc(0n)).toBe("0.00");
+    expect(formatUsdc(1n)).toBe("0.000001");
+    expect(formatUsdc(1_000_000n)).toBe("1.00");
+    expect(formatUsdc(1_500_000n)).toBe("1.50");
+    expect(formatUsdc(2_123_450n)).toBe("2.12345");
+    expect(formatUsdc(3_123_450n)).toBe("3.12345");
+    expect(formatUsdc(6_000_000n)).toBe("6.00");
+    expect(formatUsdc(1_250_000_000n)).toBe("1,250.00");
+    expect(formatUsdc(1_123_456n)).toBe("1.123456");
+    // Values beyond Number.MAX_SAFE_INTEGER remain exact in pure bigint
+    expect(formatMicroUsdc(123_456_789_012_345n)).toBe("123,456,789.012345");
+    expect(formatMicroUsdc(9_007_199_254_740_993_123_450n)).toBe(
+      "9,007,199,254,740,993.12345"
+    );
   });
 });
 
@@ -449,5 +464,54 @@ describe("PayInvoiceClient view-model derivation & exact-amount flow", () => {
         strings: hi.pay,
       })
     ).toBe("न्यूनतम भुगतान 1.00 USDC है।");
+  });
+
+  it("maps invoice status enums to localized labels in English and Hindi", () => {
+    expect(formatInvoiceStatusLabel("PARTIALLY_PAID", en.pay.statusLabels)).toBe("Partially paid");
+    expect(formatInvoiceStatusLabel("PAID", en.pay.statusLabels)).toBe("Paid");
+    expect(formatInvoiceStatusLabel("SENT", en.pay.statusLabels)).toBe("Sent");
+    expect(formatInvoiceStatusLabel("DRAFT", en.pay.statusLabels)).toBe("Draft");
+
+    expect(formatInvoiceStatusLabel("PARTIALLY_PAID", hi.pay.statusLabels)).toBe("आंशिक भुगतान");
+    expect(formatInvoiceStatusLabel("PAID", hi.pay.statusLabels)).toBe("भुगतान संपन्न");
+    expect(formatInvoiceStatusLabel("SENT", hi.pay.statusLabels)).toBe("भेजा गया");
+  });
+
+  it("renders exact 6-decimal payment amounts and human status label in receipt HTML", async () => {
+    const html = await buildReceiptHtml({
+      invoiceNumber: "INV-2026-011",
+      receiptNumber: "RCPT-INV-2026-011",
+      publicId: "raseed_receipt_precision_011",
+      title: "Advisory Retainer",
+      merchantDisplayName: "Studio Merchant",
+      merchantWallet: "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
+      totalInvoiceAmountUsdc: 6_000_000n,
+      totalPaidAmountUsdc: 3_123_450n,
+      status: "PARTIALLY_PAID",
+      createdAt: new Date("2026-12-01T00:00:00.000Z"),
+      paymentEvents: [
+        {
+          txHash: "0x" + "11".repeat(32),
+          payerAddress: "0x3333333333333333333333333333333333333333",
+          amountUsdc: 1_000_000n,
+          blockNumber: 100n,
+          confirmedAt: new Date("2026-12-01T01:00:00.000Z"),
+        },
+        {
+          txHash: "0x" + "22".repeat(32),
+          payerAddress: "0x3333333333333333333333333333333333333333",
+          amountUsdc: 2_123_450n,
+          blockNumber: 105n,
+          confirmedAt: new Date("2026-12-02T01:00:00.000Z"),
+        },
+      ],
+    });
+
+    expect(html).toContain("+1.00 USDC");
+    expect(html).toContain("+2.12345 USDC");
+    expect(html).toContain("3.12345 USDC");
+    expect(html).toContain("6.00 USDC");
+    expect(html).toContain("Status: Partially paid");
+    expect(html).not.toContain("Status: PARTIALLY_PAID");
   });
 });

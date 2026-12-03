@@ -2,6 +2,8 @@ import fs from "fs";
 import path from "path";
 import QRCode from "qrcode";
 import { formatUsdc } from "@/lib/currency";
+import { formatInvoiceStatusLabel } from "@/lib/pay/partial-payment";
+import en from "@/locales/en.json";
 import { getAppBaseUrl } from "@/config/url";
 import { CURRENT_NETWORK } from "@/config/network";
 import { formatUnambiguousDate } from "@/lib/utils/date";
@@ -764,7 +766,7 @@ export async function buildReceiptHtml(data: ReceiptPdfData): Promise<string> {
       <div class="meta-title">INVOICE DETAILS / चालान विवरण</div>
       <div class="meta-name">${escapeHtml(data.title)}</div>
       <div class="meta-detail">Invoice: ${escapeHtml(data.invoiceNumber)}</div>
-      <div class="meta-detail">Status: ${escapeHtml(data.status)}</div>
+      <div class="meta-detail">Status: ${escapeHtml(formatInvoiceStatusLabel(data.status, en.pay.statusLabels))}</div>
     </div>
 
     <div class="qr-container">

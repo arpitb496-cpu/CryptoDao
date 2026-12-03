@@ -9,7 +9,7 @@ import { ERC20_ABI, PAYMENT_ROUTER_ABI } from "@/config/contracts";
 import { avalancheFuji } from "viem/chains";
 import { Loader2, Download } from "lucide-react";
 import { isConfiguredAddress } from "@/config/network";
-import { formatExactMicroUsdcDisplay, formatMicroUsdcForInput } from "@/lib/currency";
+import { formatMicroUsdcForInput, formatUsdc } from "@/lib/currency";
 import {
   computeHalfRemainingMicro,
   derivePayViewModel,
@@ -17,6 +17,7 @@ import {
   evaluatePreSubmitFreshness,
   evaluateReportConfirmation,
   executePayApprovalAndTransfer,
+  formatInvoiceStatusLabel,
   formatPartialAmountErrorMessage,
   isInvoiceCompletedStatus,
 } from "@/lib/pay/partial-payment";
@@ -209,8 +210,6 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
     : (isCancelledOrExpired || isCancelled || isExpired)
     ? { background: "#fee2e2", color: "#991b1b" }
     : { background: "#ffb084", color: "#0a0a0a" };
-
-  const formatUsdc = (micro: bigint | string) => formatExactMicroUsdcDisplay(micro);
 
   const amountErrorText = invoice && !isTerminalOrDraft
     ? formatPartialAmountErrorMessage({
@@ -500,11 +499,17 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
           setPartialConfirmationNotice(null);
           setPaymentStep("confirmed");
           setErrorMessage(
-            payStrings.errInvoiceNotPayable.replace("{status}", freshData.status)
+            payStrings.errInvoiceNotPayable.replace(
+              "{status}",
+              formatInvoiceStatusLabel(freshData.status, payStrings.statusLabels)
+            )
           );
         } else if (freshness.kind === "not_payable") {
           setErrorMessage(
-            payStrings.errInvoiceNotPayable.replace("{status}", freshData.status)
+            payStrings.errInvoiceNotPayable.replace(
+              "{status}",
+              formatInvoiceStatusLabel(freshData.status, payStrings.statusLabels)
+            )
           );
         } else {
           setErrorMessage(
@@ -745,7 +750,7 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
     <div className="w-full min-h-screen bg-[#fffaf0] text-[#0a0a0a] relative flex flex-col box-border">
       <div
         className="w-full max-w-[520px] mx-auto flex-1 flex flex-col gap-4 px-5 pt-7"
-        style={{ paddingBottom: isTerminalOrDraft ? 36 : 136 }}
+        style={{ paddingBottom: isTerminalOrDraft ? 36 : 180 }}
       >
         {/* Header Row */}
         <div className="flex items-center gap-2.5">
@@ -1005,10 +1010,11 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
               {lang === "en" ? "Payment to" : "भुगतान प्राप्तकर्ता"}
             </div>
             <div
+              data-testid="pay-status-badge"
               className="text-xs font-medium px-3 py-1 rounded-[9px]"
               style={statusChipStyle}
             >
-              {invoice.status}
+              {formatInvoiceStatusLabel(invoice.status, payStrings.statusLabels)}
             </div>
           </div>
           <div className="text-lg font-mono font-medium text-[#0a0a0a]">
@@ -1215,8 +1221,12 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
 
       {/* Sticky Bottom Black Payment Button */}
       {!isTerminalOrDraft && (
-        <div className="fixed left-0 right-0 bottom-5 max-w-[520px] mx-auto px-5 flex flex-col gap-2 z-40 pointer-events-none">
-          <div className="pointer-events-auto">
+        <div
+          data-testid="sticky-pay-footer"
+          className="fixed left-0 right-0 bottom-0 z-40 w-full bg-[#fffaf0]/95 backdrop-blur-sm border-t border-[#e5e5e5] pt-3 pb-[max(1.25rem,env(safe-area-inset-bottom))]"
+        >
+          <div className="w-full max-w-[520px] mx-auto px-5 flex flex-col gap-2">
+            <div>
             {!isConnected ? (
               <ConnectButton.Custom>
                 {({ openConnectModal }) => (
@@ -1280,8 +1290,9 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
               </div>
             )}
           </div>
-          <div className="text-center text-xs text-[#6a6a6a]">
-            Avalanche Fuji · chain 43113
+            <div className="text-center text-xs text-[#6a6a6a]">
+              Avalanche Fuji · chain 43113
+            </div>
           </div>
         </div>
       )}
