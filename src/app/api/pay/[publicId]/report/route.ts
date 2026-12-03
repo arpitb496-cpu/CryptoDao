@@ -2,8 +2,28 @@ import { type NextRequest, NextResponse } from "next/server";
 import { PaymentReportSchema } from "@/lib/validation/payment-report";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { verifyAndRecordPayment } from "@/lib/settlement/verification";
-import { recomputeInvoiceSettlement } from "@/lib/settlement/settlement-engine";
+import { recomputeInvoiceSettlement, type SettlementResult } from "@/lib/settlement/settlement-engine";
+import { getRequiredConfirmations } from "@/config/settlement";
 import { prisma } from "@/lib/db";
+
+function extractTxConfirmationFields(
+  settlement: Partial<SettlementResult> | undefined,
+  normalizedTxHash: string
+) {
+  const requiredConfirmations =
+    settlement?.requiredConfirmations ?? getRequiredConfirmations();
+  const confirmationsCount =
+    settlement?.eventConfirmations?.[normalizedTxHash] ?? 0;
+  const txConfirmed = settlement?.validTxHashes
+    ? settlement.validTxHashes.includes(normalizedTxHash)
+    : confirmationsCount >= requiredConfirmations;
+
+  return {
+    txConfirmed,
+    confirmationsCount,
+    requiredConfirmations,
+  };
+}
 
 export function getClientIp(req: Request | NextRequest): string {
   // 1. Platform-asserted headers (cannot be forged by client on Vercel / Cloudflare)
@@ -81,42 +101,35 @@ export async function POST(
 
     const normalizedTxHash = parseResult.data.txHash.toLowerCase();
 
-    // Fast-path: If txHash is already stored as a PaymentEvent, return current state
+    // Always recompute settlement under row lock when a PaymentEvent already exists
+    // (including PAID invoices so late-confirming or overpayment events are never hidden)
     const existingEvent = await prisma.paymentEvent.findFirst({
       where: {
         txHash: normalizedTxHash,
+        invoice: { publicId },
       },
       include: {
         invoice: {
           select: {
             id: true,
-            status: true,
-            paidAmountUsdc: true,
           },
         },
       },
     });
 
     if (existingEvent) {
-      if (existingEvent.invoice.status === "PAID") {
-        return NextResponse.json({
-          success: true,
-          status: "PAID",
-          paidAmountUsdc: existingEvent.invoice.paidAmountUsdc.toString(),
-          recordedEvents: 0,
-          alreadyProcessed: true,
-        });
-      }
-
-      // If the event exists but invoice is not yet marked PAID (e.g. was waiting for confirmations),
-      // recompute settlement now that more blocks may have been mined
       const updatedSettlement = await recomputeInvoiceSettlement(existingEvent.invoice.id);
+      const confirmationFields = extractTxConfirmationFields(
+        updatedSettlement,
+        normalizedTxHash
+      );
       return NextResponse.json({
         success: true,
         status: updatedSettlement.newStatus,
         paidAmountUsdc: updatedSettlement.paidAmountUsdc.toString(),
         recordedEvents: 0,
         alreadyProcessed: true,
+        ...confirmationFields,
       });
     }
 
@@ -132,11 +145,17 @@ export async function POST(
       );
     }
 
+    const confirmationFields = extractTxConfirmationFields(
+      result.settlement,
+      normalizedTxHash
+    );
+
     return NextResponse.json({
       success: true,
       status: result.settlement?.newStatus,
       paidAmountUsdc: result.settlement?.paidAmountUsdc.toString(),
       recordedEvents: result.recordedEvents,
+      ...confirmationFields,
     });
   } catch (err) {
     console.error("Payment report endpoint error:", err);

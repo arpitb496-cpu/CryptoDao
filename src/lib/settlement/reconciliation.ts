@@ -85,6 +85,34 @@ export function verifyCronAuthorization(authHeader?: string | null): {
 export const DEFAULT_MAX_CHUNKS_PER_RUN = 15;
 export const DEFAULT_RECONCILE_TIME_BUDGET_MS = 25_000;
 
+export function selectPaidInvoicesNeedingRecompute(
+  paidInvoices: Array<{
+    id: string;
+    paidAmountUsdc: bigint;
+    paymentEvents: Array<{ amountUsdc: bigint; confirmedAt: Date }>;
+  }>,
+  now: Date = new Date()
+): string[] {
+  const twentyFourHoursAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+  const selected: string[] = [];
+
+  for (const inv of paidInvoices) {
+    const nonInvalidatedSum = inv.paymentEvents.reduce(
+      (sum, ev) => sum + ev.amountUsdc,
+      0n
+    );
+    const hasUncountedEvents = nonInvalidatedSum !== inv.paidAmountUsdc;
+    const hasRecentEvent = inv.paymentEvents.some(
+      (ev) => ev.confirmedAt >= twentyFourHoursAgo
+    );
+    if (hasUncountedEvents || hasRecentEvent) {
+      selected.push(inv.id);
+    }
+  }
+
+  return selected;
+}
+
 export interface ReconcileResult {
   acquiredLock: boolean;
   fromBlock?: bigint;
@@ -383,7 +411,7 @@ export async function runReconciliation(
           : 0n;
     }
 
-    // Include unsettled invoices
+    // Include unsettled invoices and PAID invoices with uncounted or recent (<24h) events
     const unsettledInvoices = await tx.invoice.findMany({
       where: {
         status: { in: [InvoiceStatus.SENT, InvoiceStatus.PARTIALLY_PAID, InvoiceStatus.DRAFT] },
@@ -393,6 +421,24 @@ export async function runReconciliation(
     });
     for (const u of unsettledInvoices) {
       affectedInvoiceIds.add(u.id);
+    }
+
+    const paidInvoicesWithEvents = await tx.invoice.findMany({
+      where: {
+        status: InvoiceStatus.PAID,
+        paymentEvents: { some: { invalidatedAt: null } },
+      },
+      select: {
+        id: true,
+        paidAmountUsdc: true,
+        paymentEvents: {
+          where: { invalidatedAt: null },
+          select: { amountUsdc: true, confirmedAt: true },
+        },
+      },
+    });
+    for (const paidId of selectPaidInvoicesNeedingRecompute(paidInvoicesWithEvents)) {
+      affectedInvoiceIds.add(paidId);
     }
 
     // Mark unpaid SENT invoices past due as EXPIRED using atomic conditional update
@@ -465,9 +511,12 @@ export async function runReconciliation(
     });
   }
 
-  // 5. Trigger settlement engine recomputation for affected invoices outside advisory lock
+  // 5. Trigger settlement engine recomputation for affected invoices within time budget
   if (result.acquiredLock) {
     for (const invId of affectedInvoiceIds) {
+      if (Date.now() - startTime >= timeBudgetMs) {
+        break;
+      }
       await recomputeInvoiceSettlement(invId, {
         publicClient: client,
         prismaClient: db,

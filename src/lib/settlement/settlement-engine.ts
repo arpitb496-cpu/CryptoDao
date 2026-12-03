@@ -20,6 +20,44 @@ export interface SettlementResult {
   isLate: boolean;
   hasDust: boolean;
   warnings: string[];
+  requiredConfirmations: number;
+  latestBlockNumber: bigint;
+  eventConfirmations: Record<string, number>;
+  validTxHashes: string[];
+}
+
+async function createAuditLogOnce(
+  tx: Prisma.TransactionClient,
+  params: {
+    merchantId: string;
+    invoiceId: string;
+    action: string;
+    details: Record<string, unknown>;
+  }
+): Promise<void> {
+  const existing =
+    typeof tx.auditLog.findFirst === "function"
+      ? await tx.auditLog.findFirst({
+          where: {
+            invoiceId: params.invoiceId,
+            action: params.action,
+          },
+          select: { id: true },
+        })
+      : null;
+
+  if (existing) {
+    return;
+  }
+
+  await tx.auditLog.create({
+    data: {
+      merchantId: params.merchantId,
+      invoiceId: params.invoiceId,
+      action: params.action,
+      details: JSON.stringify(params.details),
+    },
+  });
 }
 
 export async function recomputeInvoiceSettlement(
@@ -94,10 +132,23 @@ export async function recomputeInvoiceSettlement(
     const warnings: string[] = [];
     let invalidatedReorgCount = 0;
     const validEvents: typeof invoice.paymentEvents = [];
+    const eventConfirmations: Record<string, number> = {};
 
     // 4. Validate confirmations and canonical block hashes from pre-fetched chain data
     for (const event of invoice.paymentEvents) {
-      const confirmationsCount = latestBlockNumber - event.blockNumber + 1n;
+      const confirmationsCount =
+        latestBlockNumber >= event.blockNumber
+          ? latestBlockNumber - event.blockNumber + 1n
+          : 0n;
+      const normalizedHash = event.txHash.toLowerCase();
+      const confCountNum = Number(confirmationsCount);
+      if (
+        eventConfirmations[normalizedHash] === undefined ||
+        confCountNum < eventConfirmations[normalizedHash]
+      ) {
+        eventConfirmations[normalizedHash] = confCountNum;
+      }
+
       if (confirmationsCount < confirmations) {
         // Event has not reached required N confirmations yet: skip from settlement sum for now
         continue;
@@ -191,20 +242,21 @@ export async function recomputeInvoiceSettlement(
       newStatus = InvoiceStatus.CANCELLED;
       if (validEvents.length > 0) {
         warnings.push("PAYMENT_ON_CANCELLED_INVOICE");
-        await tx.auditLog.create({
-          data: {
-            merchantId: invoice.merchantId,
-            invoiceId: invoice.id,
-            action: "PAYMENT_ON_CANCELLED_INVOICE",
-            details: JSON.stringify({
-              totalReceivedUsdc: validPaidSum.toString(),
-              eventsCount: validEvents.length,
-            }),
+        await createAuditLogOnce(tx, {
+          merchantId: invoice.merchantId,
+          invoiceId: invoice.id,
+          action: "PAYMENT_ON_CANCELLED_INVOICE",
+          details: {
+            totalReceivedUsdc: validPaidSum.toString(),
+            eventsCount: validEvents.length,
           },
         });
       }
     } else {
       if (validPaidSum >= invoice.amountUsdc) {
+        newStatus = InvoiceStatus.PAID;
+      } else if (previousStatus === InvoiceStatus.PAID && invalidatedReorgCount === 0) {
+        // Recompute on an already-PAID invoice must never downgrade status when no reorg invalidated events
         newStatus = InvoiceStatus.PAID;
       } else if (nonDustPaidSum >= DUST_MICRO_USDC) {
         // Between dust and amount => PARTIALLY_PAID
@@ -214,53 +266,47 @@ export async function recomputeInvoiceSettlement(
         newStatus = previousStatus;
       }
 
-      // Overpayment flag & audit
+      // Overpayment flag & idempotent audit log (written once per invoice, not on every poll)
       if (isOverpaid) {
         warnings.push("OVERPAYMENT_RECEIVED");
-        await tx.auditLog.create({
-          data: {
-            merchantId: invoice.merchantId,
-            invoiceId: invoice.id,
-            action: "OVERPAYMENT_RECEIVED",
-            details: JSON.stringify({
-              targetAmountUsdc: invoice.amountUsdc.toString(),
-              paidAmountUsdc: validPaidSum.toString(),
-              overpaidUsdc: (validPaidSum - invoice.amountUsdc).toString(),
-            }),
+        await createAuditLogOnce(tx, {
+          merchantId: invoice.merchantId,
+          invoiceId: invoice.id,
+          action: "OVERPAYMENT_RECEIVED",
+          details: {
+            targetAmountUsdc: invoice.amountUsdc.toString(),
+            paidAmountUsdc: validPaidSum.toString(),
+            overpaidUsdc: (validPaidSum - invoice.amountUsdc).toString(),
           },
         });
       }
 
-      // Late payment flag & audit
+      // Late payment flag & idempotent audit log
       if (isLate) {
         warnings.push("LATE_PAYMENT_RECEIVED");
-        await tx.auditLog.create({
-          data: {
-            merchantId: invoice.merchantId,
-            invoiceId: invoice.id,
-            action: "LATE_PAYMENT_RECEIVED",
-            details: JSON.stringify({
-              dueDate: invoice.dueDate.toISOString(),
-              paidAmountUsdc: validPaidSum.toString(),
-            }),
+        await createAuditLogOnce(tx, {
+          merchantId: invoice.merchantId,
+          invoiceId: invoice.id,
+          action: "LATE_PAYMENT_RECEIVED",
+          details: {
+            dueDate: invoice.dueDate.toISOString(),
+            paidAmountUsdc: validPaidSum.toString(),
           },
         });
       }
 
-      // Draft invoice payment flag & audit: record payment arrival on draft invoice
+      // Draft invoice payment flag & idempotent audit log
       if (previousStatus === InvoiceStatus.DRAFT && validPaidSum > 0n) {
         warnings.push("PAYMENT_ON_DRAFT_INVOICE");
-        await tx.auditLog.create({
-          data: {
-            merchantId: invoice.merchantId,
-            invoiceId: invoice.id,
-            action: "PAYMENT_ON_DRAFT_INVOICE",
-            details: JSON.stringify({
-              previousStatus: "DRAFT",
-              newStatus,
-              totalReceivedUsdc: validPaidSum.toString(),
-              eventsCount: validEvents.length,
-            }),
+        await createAuditLogOnce(tx, {
+          merchantId: invoice.merchantId,
+          invoiceId: invoice.id,
+          action: "PAYMENT_ON_DRAFT_INVOICE",
+          details: {
+            previousStatus: "DRAFT",
+            newStatus,
+            totalReceivedUsdc: validPaidSum.toString(),
+            eventsCount: validEvents.length,
           },
         });
       }
@@ -275,6 +321,10 @@ export async function recomputeInvoiceSettlement(
       },
     });
 
+    const validTxHashes = Array.from(
+      new Set(validEvents.map((ev) => ev.txHash.toLowerCase()))
+    );
+
     return {
       invoiceId: invoice.id,
       previousStatus,
@@ -287,6 +337,10 @@ export async function recomputeInvoiceSettlement(
       isLate,
       hasDust,
       warnings,
+      requiredConfirmations: Number(confirmations),
+      latestBlockNumber,
+      eventConfirmations,
+      validTxHashes,
     };
   };
 
