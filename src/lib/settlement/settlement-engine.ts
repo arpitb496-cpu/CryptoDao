@@ -60,6 +60,32 @@ async function createAuditLogOnce(
   });
 }
 
+function getHighestNonInvalidatedBlockNumber(
+  events: ReadonlyArray<{ blockNumber: bigint; invalidatedAt?: Date | null }>
+): bigint | null {
+  let highest: bigint | null = null;
+  for (const ev of events) {
+    if (!ev.invalidatedAt && (highest === null || ev.blockNumber > highest)) {
+      highest = ev.blockNumber;
+    }
+  }
+  return highest;
+}
+
+function selectCountedEventsForEffectiveAmount<
+  T extends { amountUsdc: bigint; invalidatedAt?: Date | null },
+>(events: readonly T[], targetPaidUsdc: bigint): T[] {
+  const counted: T[] = [];
+  let running = 0n;
+  for (const ev of events) {
+    if (!ev.invalidatedAt && running + ev.amountUsdc <= targetPaidUsdc) {
+      counted.push(ev);
+      running += ev.amountUsdc;
+    }
+  }
+  return counted;
+}
+
 export async function recomputeInvoiceSettlement(
   invoiceId: string,
   options?: {
@@ -78,7 +104,7 @@ export async function recomputeInvoiceSettlement(
     where: { id: invoiceId },
     select: {
       paymentEvents: {
-        select: { blockNumber: true },
+        select: { blockNumber: true, invalidatedAt: true },
       },
     },
   });
@@ -98,15 +124,26 @@ export async function recomputeInvoiceSettlement(
     throw new Error(`RPC block check failed during settlement: ${err instanceof Error ? err.message : String(err)}`);
   }
 
-  const uniqueBlockNumbers = Array.from(new Set(preCheck.paymentEvents.map((e) => e.blockNumber)));
+  const highestPreCheckBlock = getHighestNonInvalidatedBlockNumber(preCheck.paymentEvents);
   const canonicalBlockHashes = new Map<bigint, string>();
 
-  for (const blockNumber of uniqueBlockNumbers) {
-    try {
-      const canonicalBlock = await client.getBlock({ blockNumber });
-      canonicalBlockHashes.set(blockNumber, canonicalBlock.hash.toLowerCase());
-    } catch (err) {
-      throw new Error(`RPC block lookup failed for block ${blockNumber}: ${err instanceof Error ? err.message : String(err)}`);
+  // Skip canonical block lookups if the RPC tip is already behind known non-invalidated events
+  if (highestPreCheckBlock === null || latestBlockNumber >= highestPreCheckBlock) {
+    const uniqueBlockNumbers = Array.from(
+      new Set(
+        preCheck.paymentEvents
+          .filter((e) => e.blockNumber <= latestBlockNumber)
+          .map((e) => e.blockNumber)
+      )
+    );
+
+    for (const blockNumber of uniqueBlockNumbers) {
+      try {
+        const canonicalBlock = await client.getBlock({ blockNumber });
+        canonicalBlockHashes.set(blockNumber, canonicalBlock.hash.toLowerCase());
+      } catch (err) {
+        throw new Error(`RPC block lookup failed for block ${blockNumber}: ${err instanceof Error ? err.message : String(err)}`);
+      }
     }
   }
 
@@ -119,7 +156,7 @@ export async function recomputeInvoiceSettlement(
       where: { id: invoiceId },
       include: {
         paymentEvents: {
-          orderBy: { blockNumber: "asc" },
+          orderBy: [{ blockNumber: "asc" }, { logIndex: "asc" }],
         },
         merchant: true,
       },
@@ -129,12 +166,7 @@ export async function recomputeInvoiceSettlement(
       throw new Error(`Invoice ${invoiceId} not found for settlement`);
     }
 
-    const warnings: string[] = [];
-    let invalidatedReorgCount = 0;
-    const validEvents: typeof invoice.paymentEvents = [];
     const eventConfirmations: Record<string, number> = {};
-
-    // 4. Validate confirmations and canonical block hashes from pre-fetched chain data
     for (const event of invoice.paymentEvents) {
       const confirmationsCount =
         latestBlockNumber >= event.blockNumber
@@ -148,6 +180,41 @@ export async function recomputeInvoiceSettlement(
       ) {
         eventConfirmations[normalizedHash] = confCountNum;
       }
+    }
+
+    // Stale RPC tip guard: if RPC tip is behind the highest stored non-invalidated event block,
+    // never lower paidAmountUsdc or mutate status.
+    const highestStoredBlock = getHighestNonInvalidatedBlockNumber(invoice.paymentEvents);
+    if (highestStoredBlock !== null && latestBlockNumber < highestStoredBlock) {
+      return {
+        invoiceId: invoice.id,
+        previousStatus: invoice.status,
+        newStatus: invoice.status,
+        paidAmountUsdc: invoice.paidAmountUsdc,
+        totalEventsCount: invoice.paymentEvents.length,
+        validEventsCount: 0,
+        invalidatedReorgCount: 0,
+        isOverpaid: invoice.paidAmountUsdc > invoice.amountUsdc,
+        isLate: false,
+        hasDust: false,
+        warnings: ["STALE_RPC_TIP"],
+        requiredConfirmations: Number(confirmations),
+        latestBlockNumber,
+        eventConfirmations,
+        validTxHashes: [],
+      };
+    }
+
+    const warnings: string[] = [];
+    let invalidatedReorgCount = 0;
+    const validEvents: typeof invoice.paymentEvents = [];
+
+    // 4. Validate confirmations and canonical block hashes from pre-fetched chain data
+    for (const event of invoice.paymentEvents) {
+      const confirmationsCount =
+        latestBlockNumber >= event.blockNumber
+          ? latestBlockNumber - event.blockNumber + 1n
+          : 0n;
 
       if (confirmationsCount < confirmations) {
         // Event has not reached required N confirmations yet: skip from settlement sum for now
@@ -212,55 +279,82 @@ export async function recomputeInvoiceSettlement(
 
     // 5. Financial math & flags (strictly excludes soft-invalidated events)
     let validPaidSum = 0n;
-    let nonDustPaidSum = 0n;
-    let hasDust = false;
-
     for (const ev of validEvents) {
       validPaidSum += ev.amountUsdc;
+    }
+
+    // When no reorg invalidated an event in this run, paidAmountUsdc must never decrease
+    // (protects against a lagging RPC making previously-counted events appear < N confs).
+    const effectivePaidSum =
+      invalidatedReorgCount === 0 && invoice.paidAmountUsdc > validPaidSum
+        ? invoice.paidAmountUsdc
+        : validPaidSum;
+
+    const countedEvents =
+      effectivePaidSum === validPaidSum
+        ? validEvents
+        : selectCountedEventsForEffectiveAmount(invoice.paymentEvents, effectivePaidSum);
+
+    let effectiveNonDustPaidSum = 0n;
+    let hasDust = false;
+    for (const ev of countedEvents) {
       if (ev.amountUsdc < DUST_MICRO_USDC) {
         hasDust = true;
       } else {
-        nonDustPaidSum += ev.amountUsdc;
+        effectiveNonDustPaidSum += ev.amountUsdc;
       }
     }
 
     const previousStatus = invoice.status;
     let newStatus = invoice.status;
-    const isOverpaid = validPaidSum > invoice.amountUsdc;
+    const isOverpaid = effectivePaidSum > invoice.amountUsdc;
     let isLate = false;
 
-    // Check if any payment occurred past due date
+    // Check if any counted payment occurred past due date
     const now = new Date();
     const isPastDue = now > invoice.dueDate;
-    if (validEvents.length > 0 && isPastDue) {
+    if ((countedEvents.length > 0 || effectivePaidSum > 0n) && isPastDue) {
       isLate = true;
     }
 
-    // 6. Status transitions based on settlement rules
+    // 6. Status transitions based on settlement rules & effectivePaidSum
     if (invoice.status === InvoiceStatus.CANCELLED) {
       // Payment to cancelled invoice: status remains CANCELLED; flag to merchant
       newStatus = InvoiceStatus.CANCELLED;
-      if (validEvents.length > 0) {
+      if (countedEvents.length > 0 || effectivePaidSum > 0n) {
         warnings.push("PAYMENT_ON_CANCELLED_INVOICE");
         await createAuditLogOnce(tx, {
           merchantId: invoice.merchantId,
           invoiceId: invoice.id,
           action: "PAYMENT_ON_CANCELLED_INVOICE",
           details: {
-            totalReceivedUsdc: validPaidSum.toString(),
-            eventsCount: validEvents.length,
+            totalReceivedUsdc: effectivePaidSum.toString(),
+            eventsCount: countedEvents.length,
           },
         });
       }
     } else {
-      if (validPaidSum >= invoice.amountUsdc) {
+      if (effectivePaidSum >= invoice.amountUsdc) {
         newStatus = InvoiceStatus.PAID;
       } else if (previousStatus === InvoiceStatus.PAID && invalidatedReorgCount === 0) {
-        // Recompute on an already-PAID invoice must never downgrade status when no reorg invalidated events
+        // Recompute without reorg invalidations must never downgrade PAID
         newStatus = InvoiceStatus.PAID;
-      } else if (nonDustPaidSum >= DUST_MICRO_USDC) {
+      } else if (effectiveNonDustPaidSum >= DUST_MICRO_USDC) {
         // Between dust and amount => PARTIALLY_PAID
         newStatus = InvoiceStatus.PARTIALLY_PAID;
+      } else if (
+        previousStatus === InvoiceStatus.PARTIALLY_PAID &&
+        invalidatedReorgCount === 0
+      ) {
+        // Recompute without reorg invalidations must never downgrade PARTIALLY_PAID
+        newStatus = InvoiceStatus.PARTIALLY_PAID;
+      } else if (
+        invalidatedReorgCount > 0 &&
+        (previousStatus === InvoiceStatus.PAID ||
+          previousStatus === InvoiceStatus.PARTIALLY_PAID)
+      ) {
+        // Real reorg invalidated non-dust events leaving < 0.01 USDC -> downgrade to SENT
+        newStatus = InvoiceStatus.SENT;
       } else {
         // Only dust payments (< 10,000 micro-USDC) received: payments < 0.01 USDC NEVER change status on their own
         newStatus = previousStatus;
@@ -275,8 +369,8 @@ export async function recomputeInvoiceSettlement(
           action: "OVERPAYMENT_RECEIVED",
           details: {
             targetAmountUsdc: invoice.amountUsdc.toString(),
-            paidAmountUsdc: validPaidSum.toString(),
-            overpaidUsdc: (validPaidSum - invoice.amountUsdc).toString(),
+            paidAmountUsdc: effectivePaidSum.toString(),
+            overpaidUsdc: (effectivePaidSum - invoice.amountUsdc).toString(),
           },
         });
       }
@@ -290,13 +384,13 @@ export async function recomputeInvoiceSettlement(
           action: "LATE_PAYMENT_RECEIVED",
           details: {
             dueDate: invoice.dueDate.toISOString(),
-            paidAmountUsdc: validPaidSum.toString(),
+            paidAmountUsdc: effectivePaidSum.toString(),
           },
         });
       }
 
       // Draft invoice payment flag & idempotent audit log
-      if (previousStatus === InvoiceStatus.DRAFT && validPaidSum > 0n) {
+      if (previousStatus === InvoiceStatus.DRAFT && effectivePaidSum > 0n) {
         warnings.push("PAYMENT_ON_DRAFT_INVOICE");
         await createAuditLogOnce(tx, {
           merchantId: invoice.merchantId,
@@ -305,8 +399,8 @@ export async function recomputeInvoiceSettlement(
           details: {
             previousStatus: "DRAFT",
             newStatus,
-            totalReceivedUsdc: validPaidSum.toString(),
-            eventsCount: validEvents.length,
+            totalReceivedUsdc: effectivePaidSum.toString(),
+            eventsCount: countedEvents.length,
           },
         });
       }
@@ -316,7 +410,7 @@ export async function recomputeInvoiceSettlement(
     await tx.invoice.update({
       where: { id: invoice.id },
       data: {
-        paidAmountUsdc: validPaidSum,
+        paidAmountUsdc: effectivePaidSum,
         status: newStatus,
       },
     });
@@ -329,7 +423,7 @@ export async function recomputeInvoiceSettlement(
       invoiceId: invoice.id,
       previousStatus,
       newStatus,
-      paidAmountUsdc: validPaidSum,
+      paidAmountUsdc: effectivePaidSum,
       totalEventsCount: invoice.paymentEvents.length,
       validEventsCount: validEvents.length,
       invalidatedReorgCount,

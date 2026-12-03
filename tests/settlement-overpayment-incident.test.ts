@@ -128,7 +128,22 @@ function createInMemorySettlementPrisma(initialState: {
       }),
     },
     paymentEvent: {
-      update: vi.fn(async () => ({})),
+      update: vi.fn(
+        async ({
+          where,
+          data,
+        }: {
+          where: { id: string };
+          data: { invalidatedAt: Date | null; invalidReason: string | null };
+        }) => {
+          const ev = state.events.find((e) => e.id === where.id);
+          if (ev) {
+            ev.invalidatedAt = data.invalidatedAt;
+            ev.invalidReason = data.invalidReason;
+          }
+          return ev ?? {};
+        }
+      ),
     },
     auditLog: {
       findFirst: vi.fn(async ({ where }: { where: { action: string } }) =>
@@ -144,7 +159,10 @@ function createInMemorySettlementPrisma(initialState: {
   const prismaClient = {
     invoice: {
       findUnique: vi.fn(async () => ({
-        paymentEvents: state.events.map((e) => ({ blockNumber: e.blockNumber })),
+        paymentEvents: state.events.map((e) => ({
+          blockNumber: e.blockNumber,
+          invalidatedAt: e.invalidatedAt,
+        })),
       })),
     },
     $transaction: vi.fn(async (fn: (tx: typeof txClient) => Promise<unknown>) =>
@@ -152,14 +170,19 @@ function createInMemorySettlementPrisma(initialState: {
     ),
   };
 
-  return { state, prismaClient: prismaClient as unknown as PrismaClient };
+  return { state, txClient, prismaClient: prismaClient as unknown as PrismaClient };
 }
 
-function createMockPublicClient(latestBlockNumber: bigint): PublicClient {
+function createMockPublicClient(
+  latestBlockNumber: bigint,
+  hashOverrides?: Record<string, string>
+): PublicClient {
   return {
     getBlockNumber: vi.fn(async () => latestBlockNumber),
     getBlock: vi.fn(async ({ blockNumber }: { blockNumber: bigint }) => ({
-      hash: `${BLOCK_HASH_PREFIX}${blockNumber.toString(16).padStart(2, "0")}`,
+      hash:
+        hashOverrides?.[blockNumber.toString()] ??
+        `${BLOCK_HASH_PREFIX}${blockNumber.toString(16).padStart(2, "0")}`,
     })),
   } as unknown as PublicClient;
 }
@@ -275,6 +298,197 @@ describe("INV-0008 Double-Payment, Confirmation, Receipt & Overpayment Fixes", (
       confirmations: 3,
     });
     expect(state.auditLogs.filter((l) => l.action === "OVERPAYMENT_RECEIVED")).toHaveLength(1);
+  });
+
+  it("never lowers paidAmountUsdc or downgrades PAID when RPC returns a lagging latestBlockNumber", async () => {
+    const { recomputeInvoiceSettlement: realRecompute } =
+      await vi.importActual<typeof import("@/lib/settlement/settlement-engine")>(
+        "@/lib/settlement/settlement-engine"
+      );
+    const futureDue = new Date(Date.now() + 86_400_000);
+    const b1 = 100n;
+    const b2 = 105n;
+    const b3 = 110n;
+
+    const { state, txClient, prismaClient } = createInMemorySettlementPrisma({
+      invoiceStatus: InvoiceStatus.PAID,
+      amountUsdc: 6_000_000n,
+      paidAmountUsdc: 6_000_000n,
+      dueDate: futureDue,
+      events: [
+        {
+          id: "e1",
+          txHash: TX1,
+          logIndex: 0,
+          blockNumber: b1,
+          blockHash: `${BLOCK_HASH_PREFIX}${b1.toString(16).padStart(2, "0")}`,
+          amountUsdc: 2_123_450n,
+          invalidatedAt: null,
+          invalidReason: null,
+        },
+        {
+          id: "e2",
+          txHash: TX2,
+          logIndex: 0,
+          blockNumber: b2,
+          blockHash: `${BLOCK_HASH_PREFIX}${b2.toString(16).padStart(2, "0")}`,
+          amountUsdc: 1_000_000n,
+          invalidatedAt: null,
+          invalidReason: null,
+        },
+        {
+          id: "e3",
+          txHash: TX3,
+          logIndex: 0,
+          blockNumber: b3,
+          blockHash: `${BLOCK_HASH_PREFIX}${b3.toString(16).padStart(2, "0")}`,
+          amountUsdc: 2_876_550n,
+          invalidatedAt: null,
+          invalidReason: null,
+        },
+      ],
+    });
+
+    // Case 1: RPC tip equals b3 (110) so TX3 appears < 3 confirmations, while invalidatedReorgCount === 0
+    const laggingSameBlock = await realRecompute("inv_0008", {
+      prismaClient,
+      publicClient: createMockPublicClient(110n),
+      confirmations: 3,
+    });
+    expect(laggingSameBlock.invalidatedReorgCount).toBe(0);
+    expect(laggingSameBlock.paidAmountUsdc).toBe(6_000_000n);
+    expect(laggingSameBlock.newStatus).toBe(InvoiceStatus.PAID);
+    expect(laggingSameBlock.isOverpaid).toBe(false);
+    expect(state.invoice.paidAmountUsdc).toBe(6_000_000n);
+    expect(state.invoice.status).toBe(InvoiceStatus.PAID);
+
+    // Case 2: RPC tip is behind highest stored non-invalidated block (109 < 110) -> STALE_RPC_TIP, zero DB mutations
+    vi.clearAllMocks();
+    const staleTip = await realRecompute("inv_0008", {
+      prismaClient,
+      publicClient: createMockPublicClient(109n),
+      confirmations: 3,
+    });
+    expect(staleTip.warnings).toContain("STALE_RPC_TIP");
+    expect(staleTip.paidAmountUsdc).toBe(6_000_000n);
+    expect(staleTip.newStatus).toBe(InvoiceStatus.PAID);
+    expect(staleTip.isOverpaid).toBe(false);
+    expect(txClient.invoice.update).not.toHaveBeenCalled();
+    expect(txClient.paymentEvent.update).not.toHaveBeenCalled();
+
+    // Case 3: Overpaid invoice (8.87655 on 6.00) keeps consistent isOverpaid & paidAmountUsdc on lagging node
+    const b4 = 113n;
+    state.invoice.paidAmountUsdc = 8_876_550n;
+    state.events.push({
+      id: "e4",
+      txHash: TX4,
+      logIndex: 0,
+      blockNumber: b4,
+      blockHash: `${BLOCK_HASH_PREFIX}${b4.toString(16).padStart(2, "0")}`,
+      amountUsdc: 2_876_550n,
+      invalidatedAt: null,
+      invalidReason: null,
+    });
+    const overpaidLagging = await realRecompute("inv_0008", {
+      prismaClient,
+      publicClient: createMockPublicClient(113n),
+      confirmations: 3,
+    });
+    expect(overpaidLagging.paidAmountUsdc).toBe(8_876_550n);
+    expect(overpaidLagging.newStatus).toBe(InvoiceStatus.PAID);
+    expect(overpaidLagging.isOverpaid).toBe(true);
+  });
+
+  it("real reorg (canonical block hash mismatch) still lowers paidAmountUsdc and downgrades PAID status", async () => {
+    const { recomputeInvoiceSettlement: realRecompute } =
+      await vi.importActual<typeof import("@/lib/settlement/settlement-engine")>(
+        "@/lib/settlement/settlement-engine"
+      );
+    const futureDue = new Date(Date.now() + 86_400_000);
+    const orphanedHash = "0x" + "ff".repeat(32);
+
+    // Partial downgrade: PAID -> PARTIALLY_PAID when TX3 is reorg-invalidated
+    const partialReorg = createInMemorySettlementPrisma({
+      invoiceStatus: InvoiceStatus.PAID,
+      amountUsdc: 6_000_000n,
+      paidAmountUsdc: 6_000_000n,
+      dueDate: futureDue,
+      events: [
+        {
+          id: "e1",
+          txHash: TX1,
+          logIndex: 0,
+          blockNumber: 100n,
+          blockHash: `${BLOCK_HASH_PREFIX}${(100n).toString(16).padStart(2, "0")}`,
+          amountUsdc: 2_123_450n,
+          invalidatedAt: null,
+          invalidReason: null,
+        },
+        {
+          id: "e2",
+          txHash: TX2,
+          logIndex: 0,
+          blockNumber: 105n,
+          blockHash: `${BLOCK_HASH_PREFIX}${(105n).toString(16).padStart(2, "0")}`,
+          amountUsdc: 1_000_000n,
+          invalidatedAt: null,
+          invalidReason: null,
+        },
+        {
+          id: "e3",
+          txHash: TX3,
+          logIndex: 0,
+          blockNumber: 110n,
+          blockHash: `${BLOCK_HASH_PREFIX}${(110n).toString(16).padStart(2, "0")}`,
+          amountUsdc: 2_876_550n,
+          invalidatedAt: null,
+          invalidReason: null,
+        },
+      ],
+    });
+
+    const partialResult = await realRecompute("inv_0008", {
+      prismaClient: partialReorg.prismaClient,
+      publicClient: createMockPublicClient(115n, { "110": orphanedHash }),
+      confirmations: 3,
+    });
+    expect(partialResult.invalidatedReorgCount).toBe(1);
+    expect(partialResult.paidAmountUsdc).toBe(3_123_450n);
+    expect(partialResult.newStatus).toBe(InvoiceStatus.PARTIALLY_PAID);
+    expect(partialReorg.state.invoice.paidAmountUsdc).toBe(3_123_450n);
+    expect(partialReorg.state.invoice.status).toBe(InvoiceStatus.PARTIALLY_PAID);
+    expect(partialReorg.state.auditLogs.some((l) => l.action === "REORG_EVENT_INVALIDATED")).toBe(true);
+
+    // Full downgrade: PAID -> SENT when the sole 6.00 USDC event is reorg-invalidated
+    const fullReorg = createInMemorySettlementPrisma({
+      invoiceStatus: InvoiceStatus.PAID,
+      amountUsdc: 6_000_000n,
+      paidAmountUsdc: 6_000_000n,
+      dueDate: futureDue,
+      events: [
+        {
+          id: "e1",
+          txHash: TX1,
+          logIndex: 0,
+          blockNumber: 100n,
+          blockHash: `${BLOCK_HASH_PREFIX}${(100n).toString(16).padStart(2, "0")}`,
+          amountUsdc: 6_000_000n,
+          invalidatedAt: null,
+          invalidReason: null,
+        },
+      ],
+    });
+
+    const fullResult = await realRecompute("inv_0008", {
+      prismaClient: fullReorg.prismaClient,
+      publicClient: createMockPublicClient(110n, { "100": orphanedHash }),
+      confirmations: 3,
+    });
+    expect(fullResult.invalidatedReorgCount).toBe(1);
+    expect(fullResult.paidAmountUsdc).toBe(0n);
+    expect(fullResult.newStatus).toBe(InvoiceStatus.SENT);
+    expect(fullReorg.state.invoice.paidAmountUsdc).toBe(0n);
+    expect(fullReorg.state.invoice.status).toBe(InvoiceStatus.SENT);
   });
 
   it("POST /api/pay/[publicId]/report recomputes even when invoice is PAID and exposes txConfirmed & confirmation counts", async () => {
