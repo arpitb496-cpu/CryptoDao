@@ -576,6 +576,27 @@ export default function InvoiceDetailPage({
                     </div>
                   </div>
                 )}
+                {paidMicro > totalMicro && (
+                  <div
+                    className="mt-2 pt-2 border-t border-[#e5e5e5] space-y-0.5 text-xs"
+                    data-testid="merchant-overpaid-summary"
+                  >
+                    <div className="flex sm:justify-end gap-2">
+                      <span className="text-[#6a6a6a]">{t("invoiceDetail.totalPaid")}:</span>
+                      <span className="font-mono font-medium text-[#173f32]">
+                        {formatUsdc(paidMicro)} USDC
+                      </span>
+                    </div>
+                    <div className="flex sm:justify-end gap-2 text-[#b64d31] font-semibold">
+                      <span>
+                        {t("invoiceDetail.overpaidBy").replace(
+                          "{amount}",
+                          formatUsdc(paidMicro - totalMicro)
+                        )}
+                      </span>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
 
@@ -667,7 +688,10 @@ export default function InvoiceDetailPage({
 
               {BigInt(invoice.paidAmountUsdc) > BigInt(invoice.amountUsdc) && (
                 <span className="px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-[#b8a4ed] text-[#0a0a0a]">
-                  {t("invoiceDetail.overpaid")} (+{formatUsdc(BigInt(invoice.paidAmountUsdc) - BigInt(invoice.amountUsdc))} USDC)
+                  {t("invoiceDetail.overpaidBy").replace(
+                    "{amount}",
+                    formatUsdc(BigInt(invoice.paidAmountUsdc) - BigInt(invoice.amountUsdc))
+                  )}
                 </span>
               )}
             </div>

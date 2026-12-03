@@ -4,7 +4,7 @@ import { requireAuthenticatedMerchant } from "@/lib/auth/authorization";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { prisma } from "@/lib/db";
 import { escapeCsvCell, evaluateInvoiceStatus } from "@/lib/invoice-utils";
-import { formatUsdc } from "@/lib/currency";
+import { formatMicroUsdcPlain } from "@/lib/currency";
 
 export const dynamic = "force-dynamic";
 
@@ -49,8 +49,8 @@ export async function GET() {
         escapeCsvCell(inv.clientEmail || ""),
         escapeCsvCell(inv.dueDate.toISOString().split("T")[0]),
         escapeCsvCell(status),
-        escapeCsvCell(formatUsdc(inv.amountUsdc)),
-        escapeCsvCell(formatUsdc(inv.paidAmountUsdc)),
+        escapeCsvCell(formatMicroUsdcPlain(inv.amountUsdc)),
+        escapeCsvCell(formatMicroUsdcPlain(inv.paidAmountUsdc)),
         escapeCsvCell(inv.createdAt.toISOString()),
       ].join(",");
     });

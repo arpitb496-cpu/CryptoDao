@@ -13,6 +13,7 @@ import { formatMicroUsdcForInput, formatUsdc } from "@/lib/currency";
 import {
   computeHalfRemainingMicro,
   derivePayViewModel,
+  evaluatePendingTxClearEligibility,
   evaluatePollInvoiceConfirmation,
   evaluatePreSubmitFreshness,
   evaluateReportConfirmation,
@@ -20,6 +21,7 @@ import {
   formatInvoiceStatusLabel,
   formatPartialAmountErrorMessage,
   isInvoiceCompletedStatus,
+  type PendingTxChainProbe,
 } from "@/lib/pay/partial-payment";
 import en from "@/locales/en.json";
 import hi from "@/locales/hi.json";
@@ -33,6 +35,9 @@ interface PublicInvoiceData {
   amountUsdc: string;
   paidAmountUsdc: string;
   remainingUsdc: string;
+  pendingPaidUsdc?: string;
+  hasPendingPayment?: boolean;
+  payableRemainingUsdc?: string;
   dueDate: string;
   status: string;
   merchant: {
@@ -97,6 +102,9 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
     remainingUsdc: bigint;
   } | null>(null);
   const [isCheckingFreshness, setIsCheckingFreshness] = useState(false);
+  const [isPollTimedOut, setIsPollTimedOut] = useState(false);
+  const [isCheckingPendingTx, setIsCheckingPendingTx] = useState(false);
+  const [pollRetryTick, setPollRetryTick] = useState(0);
   const hasCustomAmountRef = useRef(false);
   const baselinePaidUsdcRef = useRef<bigint | null>(null);
 
@@ -106,6 +114,40 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
   const { switchChain } = useSwitchChain();
   const { writeContractAsync } = useWriteContract();
   const publicClient = usePublicClient();
+
+  const applyFetchedInvoice = useCallback(
+    (data: PublicInvoiceData) => {
+      setInvoice(data);
+      const dataRemaining = BigInt(data.remainingUsdc);
+      const dataPayableRemaining =
+        data.payableRemainingUsdc !== undefined
+          ? BigInt(data.payableRemainingUsdc)
+          : dataRemaining;
+      const dataHasPending =
+        Boolean(data.hasPendingPayment) ||
+        (data.pendingPaidUsdc !== undefined && BigInt(data.pendingPaidUsdc) > 0n);
+      const isCompleted = isInvoiceCompletedStatus(data.status, dataRemaining);
+
+      if (isCompleted) {
+        if (typeof window !== "undefined") {
+          localStorage.removeItem(pendingTxStorageKey);
+        }
+        setPendingTxHash(null);
+        setPaymentStep("confirmed");
+        setIsPollTimedOut(false);
+        setReportStatusMessage(null);
+      } else if (dataHasPending) {
+        setPaymentStep("waiting_confirmation");
+        setReportStatusMessage((prev) => prev ?? payStrings.errPendingConfirmation);
+        if (dataPayableRemaining > 0n && !hasCustomAmountRef.current) {
+          setPayAmountInput(formatMicroUsdcForInput(dataPayableRemaining));
+        }
+      } else if (dataPayableRemaining > 0n && !hasCustomAmountRef.current) {
+        setPayAmountInput(formatMicroUsdcForInput(dataPayableRemaining));
+      }
+    },
+    [pendingTxStorageKey, payStrings.errPendingConfirmation]
+  );
 
   useEffect(() => {
     let ignore = false;
@@ -118,20 +160,7 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
         }
         const data = (await res.json()) as PublicInvoiceData;
         if (!ignore) {
-          setInvoice(data);
-          const dataRemaining = BigInt(data.remainingUsdc);
-          const isCompleted = isInvoiceCompletedStatus(data.status, dataRemaining);
-
-          if (isCompleted) {
-            if (typeof window !== "undefined") {
-              localStorage.removeItem(pendingTxStorageKey);
-            }
-            setPendingTxHash(null);
-            setPaymentStep("confirmed");
-            setReportStatusMessage(null);
-          } else if (dataRemaining > 0n && !hasCustomAmountRef.current) {
-            setPayAmountInput(formatMicroUsdcForInput(dataRemaining));
-          }
+          applyFetchedInvoice(data);
         }
       } catch {
         if (!ignore) setNotFound(true);
@@ -143,7 +172,7 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
     return () => {
       ignore = true;
     };
-  }, [publicId, pendingTxStorageKey]);
+  }, [publicId, applyFetchedInvoice]);
 
   // Read USDC Balance
   const { data: usdcBalanceRaw, refetch: refetchBalance } = useReadContract({
@@ -163,8 +192,17 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
     query: { enabled: !!address && !!invoice?.network.routerAddress },
   });
 
+  const amountUsdc = invoice ? BigInt(invoice.amountUsdc) : 0n;
   const paidAmountUsdc = invoice ? BigInt(invoice.paidAmountUsdc || "0") : 0n;
   const remainingUsdc = invoice ? BigInt(invoice.remainingUsdc) : 0n;
+  const pendingPaidUsdc = invoice?.pendingPaidUsdc ? BigInt(invoice.pendingPaidUsdc) : 0n;
+  const hasPendingPayment = Boolean(invoice?.hasPendingPayment) || pendingPaidUsdc > 0n;
+  const payableRemainingUsdc =
+    invoice?.payableRemainingUsdc !== undefined
+      ? BigInt(invoice.payableRemainingUsdc)
+      : remainingUsdc > pendingPaidUsdc
+        ? remainingUsdc - pendingPaidUsdc
+        : 0n;
   const isWrongChain = isConnected && chain?.id !== (invoice?.network.chainId || avalancheFuji.id);
 
   const {
@@ -173,6 +211,9 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
     isCancelledOrExpired,
     isDraft,
     isAlreadyPaid,
+    hasPendingLock,
+    effectivePayableRemaining,
+    overpaidUsdc,
     amountValidation,
     selectedMicro,
     hasInsufficientBalance,
@@ -193,8 +234,12 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
     showPartialBreakdown,
   } = derivePayViewModel({
     status: invoice?.status ?? null,
+    amountUsdc,
     paidAmountUsdc,
     remainingUsdc,
+    payableRemainingUsdc,
+    hasPendingPayment,
+    pendingPaidUsdc,
     payAmountInput,
     paymentStep,
     pendingTxHash,
@@ -211,11 +256,11 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
     ? { background: "#fee2e2", color: "#991b1b" }
     : { background: "#ffb084", color: "#0a0a0a" };
 
-  const amountErrorText = invoice && !isTerminalOrDraft
+  const amountErrorText = invoice && !isTerminalOrDraft && !isAmountLocked
     ? formatPartialAmountErrorMessage({
         reason: amountValidation.reason,
         minPayMicro: amountValidation.minPayMicro,
-        remainingUsdc,
+        remainingUsdc: effectivePayableRemaining,
         userBalance,
         strings: payStrings,
       })
@@ -238,11 +283,123 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
     setPendingTxHash(null);
     setTxHash(null);
     setPaymentStep("idle");
+    setIsPollTimedOut(false);
     setReportStatusMessage(null);
     if (errorMsg) {
       setErrorMessage(errorMsg);
     }
   }, [pendingTxStorageKey]);
+
+  const handleCheckAgain = useCallback(async () => {
+    setErrorMessage(null);
+    setIsPollTimedOut(false);
+    const activeTx = txHash || pendingTxHash;
+    if (activeTx) {
+      setPollRetryTick((tick) => tick + 1);
+      return;
+    }
+    try {
+      const res = await fetch(`/api/pay/${publicId}`);
+      if (res.ok) {
+        const data = (await res.json()) as PublicInvoiceData;
+        const dataRemaining = BigInt(data.remainingUsdc);
+        const dataPayableRemaining =
+          data.payableRemainingUsdc !== undefined
+            ? BigInt(data.payableRemainingUsdc)
+            : dataRemaining;
+        const dataHasPending =
+          Boolean(data.hasPendingPayment) ||
+          (data.pendingPaidUsdc !== undefined && BigInt(data.pendingPaidUsdc) > 0n);
+        setInvoice(data);
+        if (isInvoiceCompletedStatus(data.status, dataRemaining)) {
+          setPaymentStep("confirmed");
+          setReportStatusMessage(null);
+        } else if (!dataHasPending) {
+          setPaymentStep("idle");
+          setReportStatusMessage(null);
+          if (dataPayableRemaining > 0n) {
+            setPayAmountInput(formatMicroUsdcForInput(dataPayableRemaining));
+          }
+        }
+      }
+    } catch {
+      setErrorMessage(payStrings.errRefreshFailed);
+    }
+  }, [txHash, pendingTxHash, publicId, payStrings.errRefreshFailed]);
+
+  const handleManualClearPending = useCallback(async () => {
+    const activeTx = txHash || pendingTxHash;
+    if (typeof window !== "undefined") {
+      const confirmed = window.confirm(payStrings.clearPendingConfirmPrompt);
+      if (!confirmed) return;
+    }
+
+    if (!activeTx) {
+      await handleCheckAgain();
+      return;
+    }
+
+    setIsCheckingPendingTx(true);
+    setErrorMessage(null);
+    try {
+      let probe: PendingTxChainProbe = { state: "rpc_error" };
+      if (publicClient && activeTx.startsWith("0x")) {
+        try {
+          const receipt = await publicClient.getTransactionReceipt({
+            hash: activeTx as `0x${string}`,
+          });
+          probe = {
+            state: receipt.status === "reverted" ? "receipt_reverted" : "receipt_success",
+          };
+        } catch {
+          try {
+            const txObj = await publicClient.getTransaction({
+              hash: activeTx as `0x${string}`,
+            });
+            probe = { state: txObj ? "pending_in_mempool" : "not_found" };
+          } catch (txErr: unknown) {
+            const errName = txErr instanceof Error ? txErr.name : "";
+            const errMsg = (
+              txErr instanceof Error ? txErr.message : String(txErr)
+            ).toLowerCase();
+            const isNotFound =
+              errName === "TransactionNotFoundError" ||
+              errMsg.includes("could not be found") ||
+              errMsg.includes("not found");
+            probe = { state: isNotFound ? "not_found" : "rpc_error" };
+          }
+        }
+      }
+
+      const clearance = evaluatePendingTxClearEligibility(probe);
+      if (!clearance.allowClear) {
+        setErrorMessage(
+          clearance.reason === "receipt_success"
+            ? payStrings.clearPendingBlockedSuccess
+            : payStrings.clearPendingBlockedPending
+        );
+        return;
+      }
+
+      clearPendingTx(
+        lang === "en"
+          ? "Pending transaction cleared after confirming it reverted or was not found on chain."
+          : "ऑन-चेन विफलता या अनुपस्थिति की पुष्टि के बाद लंबित स्थिति हटा दी गई।"
+      );
+    } finally {
+      setIsCheckingPendingTx(false);
+    }
+  }, [
+    txHash,
+    pendingTxHash,
+    payStrings.clearPendingConfirmPrompt,
+    payStrings.clearPendingBlockedSuccess,
+    payStrings.clearPendingBlockedPending,
+    handleCheckAgain,
+    publicClient,
+    clearPendingTx,
+    lang,
+  ]);
 
   useEffect(() => {
     const activeTx = txHash || pendingTxHash;
@@ -259,10 +416,15 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
       if (!cancelled) {
         setPendingTxHash(null);
         setTxHash(null);
+        setIsPollTimedOut(false);
         setReportStatusMessage(null);
         hasCustomAmountRef.current = false;
+        const nextPayable =
+          updatedInvoice?.payableRemainingUsdc !== undefined
+            ? BigInt(updatedInvoice.payableRemainingUsdc)
+            : updatedRemaining;
         setPartialConfirmationNotice({ txHash: activeTx, remainingUsdc: updatedRemaining });
-        setPayAmountInput(formatMicroUsdcForInput(updatedRemaining));
+        setPayAmountInput(formatMicroUsdcForInput(nextPayable));
         if (updatedInvoice) {
           setInvoice(updatedInvoice);
         }
@@ -278,6 +440,7 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
       }
       if (!cancelled) {
         setPendingTxHash(null);
+        setIsPollTimedOut(false);
         setPartialConfirmationNotice(null);
         setPaymentStep("confirmed");
         setReportStatusMessage(null);
@@ -348,61 +511,79 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
           }
         } else {
           const reportData = await reportRes.json();
-          if (reportData.status === "PAID" || reportData.status === "PARTIALLY_PAID") {
-            const invRes = await fetch(`/api/pay/${publicId}`);
-            let updated: PublicInvoiceData | undefined;
-            if (invRes.ok) {
-              updated = (await invRes.json()) as PublicInvoiceData;
-            }
-            const fallbackRemaining =
-              invoiceAmountUsdcRef.current !== null && reportData.paidAmountUsdc
-                ? invoiceAmountUsdcRef.current > BigInt(reportData.paidAmountUsdc)
-                  ? invoiceAmountUsdcRef.current - BigInt(reportData.paidAmountUsdc)
-                  : 0n
-                : 0n;
-            const freshRemainingUsdc = updated ? BigInt(updated.remainingUsdc) : fallbackRemaining;
-
-            const decision = evaluateReportConfirmation({
-              reportStatus: reportData.status,
-              freshRemainingUsdc,
-            });
-
-            if (decision.outcome === "paid_full") {
-              completeFullConfirmation(updated);
-              return true;
-            }
-            if (decision.outcome === "paid_partial") {
-              completePartialConfirmation(decision.remainingUsdc, updated);
-              return true;
-            }
-          } else {
-            if (!cancelled) {
-              setReportStatusMessage(
-                lang === "en"
-                  ? "Waiting for blockchain confirmations. This can take a minute."
-                  : "ब्लॉकचेन पुष्टि की प्रतीक्षा की जा रही है। इसमें एक मिनट लग सकता है।"
-              );
-            }
+          const invRes = await fetch(`/api/pay/${publicId}`);
+          let updated: PublicInvoiceData | undefined;
+          if (invRes.ok) {
+            updated = (await invRes.json()) as PublicInvoiceData;
+            if (!cancelled) setInvoice(updated);
           }
-        }
+          const fallbackRemaining =
+            invoiceAmountUsdcRef.current !== null && reportData.paidAmountUsdc
+              ? invoiceAmountUsdcRef.current > BigInt(reportData.paidAmountUsdc)
+                ? invoiceAmountUsdcRef.current - BigInt(reportData.paidAmountUsdc)
+                : 0n
+              : 0n;
+          const freshRemainingUsdc = updated ? BigInt(updated.remainingUsdc) : fallbackRemaining;
+          const freshPaidAmountUsdc = updated
+            ? BigInt(updated.paidAmountUsdc || "0")
+            : reportData.paidAmountUsdc !== undefined
+              ? BigInt(reportData.paidAmountUsdc)
+              : undefined;
 
-        const invRes = await fetch(`/api/pay/${publicId}`);
-        if (invRes.ok) {
-          const updated = (await invRes.json()) as PublicInvoiceData;
-          if (!cancelled) setInvoice(updated);
-          const pollOutcome = evaluatePollInvoiceConfirmation({
-            status: updated.status,
-            remainingUsdc: BigInt(updated.remainingUsdc),
-            paidAmountUsdc: BigInt(updated.paidAmountUsdc || "0"),
+          const decision = evaluateReportConfirmation({
+            reportStatus: reportData.status,
+            freshRemainingUsdc,
+            txConfirmed: reportData.txConfirmed === true,
+            freshPaidAmountUsdc,
             baselinePaidUsdc: baselinePaidUsdcRef.current,
           });
-          if (pollOutcome.outcome === "paid_full") {
+
+          if (decision.outcome === "paid_full") {
             completeFullConfirmation(updated);
             return true;
           }
-          if (pollOutcome.outcome === "paid_partial") {
-            completePartialConfirmation(pollOutcome.remainingUsdc, updated);
+          if (decision.outcome === "paid_partial") {
+            completePartialConfirmation(decision.remainingUsdc, updated);
             return true;
+          }
+
+          if (!cancelled) {
+            const confs =
+              typeof reportData.confirmationsCount === "number" &&
+              typeof reportData.requiredConfirmations === "number"
+                ? ` (${reportData.confirmationsCount}/${reportData.requiredConfirmations})`
+                : "";
+            setReportStatusMessage(
+              lang === "en"
+                ? `Waiting for blockchain confirmations${confs}. This can take a minute.`
+                : `ब्लॉकचेन पुष्टि की प्रतीक्षा की जा रही है${confs}। इसमें एक मिनट लग सकता है।`
+            );
+          }
+        }
+
+        if (!reportRes.ok) {
+          const invRes = await fetch(`/api/pay/${publicId}`);
+          if (invRes.ok) {
+            const updated = (await invRes.json()) as PublicInvoiceData;
+            if (!cancelled) setInvoice(updated);
+            const updatedHasPending =
+              Boolean(updated.hasPendingPayment) ||
+              (updated.pendingPaidUsdc !== undefined && BigInt(updated.pendingPaidUsdc) > 0n);
+            const pollOutcome = evaluatePollInvoiceConfirmation({
+              status: updated.status,
+              remainingUsdc: BigInt(updated.remainingUsdc),
+              paidAmountUsdc: BigInt(updated.paidAmountUsdc || "0"),
+              baselinePaidUsdc: baselinePaidUsdcRef.current,
+              hasPendingPayment: updatedHasPending,
+            });
+            if (pollOutcome.outcome === "paid_full") {
+              completeFullConfirmation(updated);
+              return true;
+            }
+            if (pollOutcome.outcome === "paid_partial") {
+              completePartialConfirmation(pollOutcome.remainingUsdc, updated);
+              return true;
+            }
           }
         }
       } catch (networkErr) {
@@ -417,11 +598,8 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
       }
 
       if (attempts >= maxAttempts && !cancelled) {
-        clearPendingTx(
-          lang === "en"
-            ? "Transaction confirmation timed out or was dropped from the mempool. Pending state cleared; you may check your wallet and try again."
-            : "लेनदेन पुष्टि की समय सीमा समाप्त हो गई या mempool से हट गया। लंबित स्थिति हटा दी गई है; आप अपने वॉलेट की जांच कर पुनः प्रयास कर सकते हैं।"
-        );
+        setIsPollTimedOut(true);
+        setReportStatusMessage(payStrings.stillConfirmingTimeout);
         return true;
       }
       return false;
@@ -438,10 +616,10 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
       cancelled = true;
       clearInterval(interval);
     };
-  }, [paymentStep, txHash, pendingTxHash, publicId, pendingTxStorageKey, lang, refetchBalance, refetchAllowance, clearPendingTx, publicClient]);
+  }, [paymentStep, txHash, pendingTxHash, publicId, pendingTxStorageKey, lang, refetchBalance, refetchAllowance, clearPendingTx, publicClient, pollRetryTick, payStrings.stillConfirmingTimeout]);
 
   const handlePay = async () => {
-    if (!invoice || !address || isDraft || isCancelledOrExpired || isAmountLocked) return;
+    if (!invoice || !address || isDraft || isCancelledOrExpired || isAmountLocked || hasPendingLock) return;
     if (!isConfiguredAddress(invoice?.network?.routerAddress)) {
       setErrorMessage(
         lang === "en"
@@ -488,6 +666,9 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
         freshStatus: freshData.status,
         freshRemainingUsdc: freshData.remainingUsdc,
         freshPaidAmountUsdc: freshData.paidAmountUsdc,
+        freshPendingPaidUsdc: freshData.pendingPaidUsdc,
+        freshHasPendingPayment: freshData.hasPendingPayment,
+        freshPayableRemainingUsdc: freshData.payableRemainingUsdc,
       });
 
       if (!freshness.ok) {
@@ -504,6 +685,10 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
               formatInvoiceStatusLabel(freshData.status, payStrings.statusLabels)
             )
           );
+        } else if (freshness.kind === "pending_confirmation") {
+          setPaymentStep("waiting_confirmation");
+          setReportStatusMessage(payStrings.errPendingConfirmation);
+          setErrorMessage(payStrings.errPendingConfirmation);
         } else if (freshness.kind === "not_payable") {
           setErrorMessage(
             payStrings.errInvoiceNotPayable.replace(
@@ -512,10 +697,12 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
             )
           );
         } else {
+          hasCustomAmountRef.current = false;
+          setPayAmountInput(formatMicroUsdcForInput(freshness.freshPayableRemainingUsdc));
           setErrorMessage(
             payStrings.errStaleRemaining.replace(
               "{amount}",
-              formatUsdc(freshness.freshRemainingUsdc)
+              formatUsdc(freshness.freshPayableRemainingUsdc)
             )
           );
         }
@@ -867,6 +1054,14 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
                 ? "Payment has been confirmed on Avalanche Fuji."
                 : "Avalanche Fuji पर भुगतान की पुष्टि हो चुकी है।"}
             </p>
+            {overpaidUsdc > 0n && (
+              <div
+                data-testid="pay-overpaid-banner"
+                className="px-3 py-1 rounded-full bg-[#ffb084] text-[#0a0a0a] text-xs font-semibold"
+              >
+                {payStrings.overpaidBy.replace("{amount}", formatUsdc(overpaidUsdc))}
+              </div>
+            )}
             {txHash ? (
               <a
                 href={`${invoice.network.explorerUrl}/tx/${txHash}`}
@@ -927,9 +1122,19 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
             data-testid="payment-waiting-notice"
             className="p-5 rounded-[20px] bg-[#f5f0e0] border border-[#0a0a0a] text-[#0a0a0a] text-center flex flex-col items-center gap-2"
           >
-            <div className="animate-spin w-7 h-7 border-[3px] border-[#0a0a0a] border-t-transparent rounded-full" />
+            {isPollTimedOut ? (
+              <div className="w-8 h-8 rounded-full bg-[#ffb084] text-[#0a0a0a] flex items-center justify-center text-sm font-bold">
+                !
+              </div>
+            ) : (
+              <div className="animate-spin w-7 h-7 border-[3px] border-[#0a0a0a] border-t-transparent rounded-full" />
+            )}
             <div className="font-medium text-sm">
-              {lang === "en" ? "Submitted, waiting for confirmations..." : "प्रस्तुत किया गया, पुष्टि की प्रतीक्षा की जा रही है..."}
+              {isPollTimedOut
+                ? payStrings.stillConfirmingTimeout
+                : lang === "en"
+                  ? "Submitted, waiting for confirmations..."
+                  : "प्रस्तुत किया गया, पुष्टि की प्रतीक्षा की जा रही है..."}
             </div>
             <div data-testid="report-status-message" className="text-xs text-[#3a3a3a]">
               {reportStatusMessage || (lang === "en" ? "Waiting for blockchain confirmations. This can take a minute." : "ब्लॉकचेन पुष्टि की प्रतीक्षा की जा रही है। इसमें एक मिनट लग सकता है।")}
@@ -946,20 +1151,25 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
             )}
             <button
               type="button"
-              onClick={() =>
-                clearPendingTx(
-                  lang === "en"
-                    ? "Pending transaction state cleared. You can try paying again."
-                    : "लंबित लेनदेन स्थिति हटा दी गई। आप पुनः भुगतान का प्रयास कर सकते हैं।"
-                )
-              }
-              className="text-xs font-medium text-[#b64d31] underline bg-transparent border-0 cursor-pointer min-h-[44px]"
-              data-testid="clear-pending-tx-btn"
+              onClick={handleCheckAgain}
+              data-testid="check-again-btn"
+              className="px-4 py-2 rounded-full bg-[#0a0a0a] text-[#fffaf0] text-xs font-medium cursor-pointer hover:bg-[#1f1f1f] transition-colors"
             >
-              {lang === "en"
-                ? "Stuck? Clear pending status to retry"
-                : "अटका हुआ है? पुनः प्रयास करने के लिए लंबित स्थिति हटाएं"}
+              {payStrings.checkAgainBtn}
             </button>
+            {(txHash || pendingTxHash) && (
+              <button
+                type="button"
+                disabled={isCheckingPendingTx}
+                onClick={handleManualClearPending}
+                className="text-xs font-medium text-[#b64d31] underline bg-transparent border-0 cursor-pointer min-h-[44px] disabled:opacity-50"
+                data-testid="clear-pending-tx-btn"
+              >
+                {lang === "en"
+                  ? "Stuck? Clear pending status to retry"
+                  : "अटका हुआ है? पुनः प्रयास करने के लिए लंबित स्थिति हटाएं"}
+              </button>
+            )}
           </div>
         ) : partialConfirmationNotice ? (
           <div
@@ -1044,16 +1254,32 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
           )}
 
           {showTotalPaidCard ? (
-            <div className="flex items-baseline justify-between pt-3 border-t border-[#e5e5e5]">
-              <span className="text-sm text-[#3a3a3a]">
-                {lang === "en" ? "Total paid" : "कुल भुगतान"}
-              </span>
-              <span>
-                <span className="text-4xl font-light font-mono tabular-nums tracking-[-0.04em] text-[#0a0a0a]">
-                  {formatUsdc(paidAmountUsdc > 0n ? paidAmountUsdc : invoice.amountUsdc)}
-                </span>{" "}
-                <span className="text-sm font-medium text-[#b64d31]">USDC</span>
-              </span>
+            <div className="pt-3 border-t border-[#e5e5e5] flex flex-col gap-2">
+              {overpaidUsdc > 0n && (
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-[#6a6a6a]">{payStrings.invoiceTotal}</span>
+                  <span className="font-mono text-[#0a0a0a]">{formatUsdc(invoice.amountUsdc)} USDC</span>
+                </div>
+              )}
+              <div className="flex items-baseline justify-between">
+                <span className="text-sm text-[#3a3a3a]">
+                  {payStrings.totalPaidLabel}
+                </span>
+                <span>
+                  <span className="text-4xl font-light font-mono tabular-nums tracking-[-0.04em] text-[#0a0a0a]">
+                    {formatUsdc(paidAmountUsdc)}
+                  </span>{" "}
+                  <span className="text-sm font-medium text-[#b64d31]">USDC</span>
+                </span>
+              </div>
+              {overpaidUsdc > 0n && (
+                <div
+                  data-testid="pay-card-overpaid"
+                  className="text-xs font-semibold text-[#b64d31] text-right"
+                >
+                  {payStrings.overpaidBy.replace("{amount}", formatUsdc(overpaidUsdc))}
+                </div>
+              )}
             </div>
           ) : showPartialBreakdown ? (
             <div
@@ -1068,6 +1294,14 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
                 <span className="text-[#6a6a6a]">{payStrings.paidSoFar}</span>
                 <span className="font-mono text-[#173f32]">{formatUsdc(paidAmountUsdc)} USDC</span>
               </div>
+              {pendingPaidUsdc > 0n && (
+                <div className="flex items-center justify-between text-sm" data-testid="pay-pending-amount">
+                  <span className="text-[#b64d31]">{payStrings.pendingConfirmationLabel}</span>
+                  <span className="font-mono font-medium text-[#b64d31]">
+                    {formatUsdc(pendingPaidUsdc)} USDC
+                  </span>
+                </div>
+              )}
               <div className="flex items-baseline justify-between pt-2 border-t border-[#e5e5e5]/70">
                 <span className="text-sm font-bold text-[#0a0a0a]">{payStrings.remaining}</span>
                 <span>
@@ -1085,7 +1319,7 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
               </span>
               <span>
                 <span className="text-4xl font-light font-mono tabular-nums tracking-[-0.04em] text-[#0a0a0a]">
-                  {formatUsdc(remainingUsdc)}
+                  {formatUsdc(effectivePayableRemaining)}
                 </span>{" "}
                 <span className="text-sm font-medium text-[#b64d31]">USDC</span>
               </span>
@@ -1106,7 +1340,7 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
                     onClick={() => {
                       hasCustomAmountRef.current = false;
                       setErrorMessage(null);
-                      setPayAmountInput(formatMicroUsdcForInput(remainingUsdc));
+                      setPayAmountInput(formatMicroUsdcForInput(effectivePayableRemaining));
                     }}
                     className="px-2.5 py-1 rounded-full text-[11px] font-medium border border-[#0a0a0a]/20 bg-[#fffaf0] hover:bg-[#f0ead6] text-[#0a0a0a] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
                   >
@@ -1119,7 +1353,7 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
                     onClick={() => {
                       hasCustomAmountRef.current = true;
                       setErrorMessage(null);
-                      const halfMicro = computeHalfRemainingMicro(remainingUsdc);
+                      const halfMicro = computeHalfRemainingMicro(effectivePayableRemaining);
                       setPayAmountInput(formatMicroUsdcForInput(halfMicro));
                     }}
                     className="px-2.5 py-1 rounded-full text-[11px] font-medium border border-[#0a0a0a]/20 bg-[#fffaf0] hover:bg-[#f0ead6] text-[#0a0a0a] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
@@ -1263,6 +1497,8 @@ export default function PayInvoiceClient({ publicId }: { publicId: string }) {
                   ? (lang === "en" ? "Approving USDC..." : "स्वीकृत किया जा रहा है...")
                   : effectivePaymentStep === "paying"
                   ? (lang === "en" ? "Paying on-chain..." : "भुगतान किया जा रहा है...")
+                  : effectivePaymentStep === "waiting_confirmation" || hasPendingLock
+                  ? payStrings.pendingConfirmationLabel
                   : isAlreadyPaid || (effectivePaymentStep as string) === "confirmed"
                   ? (lang === "en" ? "Payment completed" : "भुगतान संपन्न")
                   : hasInsufficientBalance && amountValidation.reason === "exceeds_balance"
