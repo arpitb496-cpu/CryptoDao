@@ -2,12 +2,16 @@ import { describe, it, expect, vi } from "vitest";
 import {
   formatMicroUsdc,
   formatMicroUsdcForInput,
+  formatMicroUsdcPlain,
   formatUsdc,
   parseStrictUsdcInput,
 } from "@/lib/currency";
 import {
+  buildReceiptPdfEventFields,
   computeHalfRemainingMicro,
+  computePayPublicAmounts,
   derivePayViewModel,
+  evaluatePendingTxClearEligibility,
   evaluatePollInvoiceConfirmation,
   evaluatePreSubmitFreshness,
   evaluateReportConfirmation,
@@ -17,6 +21,7 @@ import {
   getMinPartialPayMicro,
   isInvoiceCompletedStatus,
   isInvoicePayableStatus,
+  partitionReceiptPaymentEvents,
   validatePartialPaymentAmount,
 } from "@/lib/pay/partial-payment";
 import { buildReceiptHtml } from "@/lib/pdf/generate-invoice-pdf";
@@ -242,6 +247,7 @@ describe("Partial-payment completion, freshness, and polling transitions", () =>
       kind: "stale_remaining",
       status: "PARTIALLY_PAID",
       freshRemainingUsdc: 3_000_000n,
+      freshPayableRemainingUsdc: 3_000_000n,
     });
 
     expect(
@@ -264,6 +270,24 @@ describe("Partial-payment completion, freshness, and polling transitions", () =>
 
     expect(
       evaluatePreSubmitFreshness({
+        selectedMicro: 2_876_550n,
+        freshStatus: "PARTIALLY_PAID",
+        freshRemainingUsdc: "2876550",
+        freshPaidAmountUsdc: "3123450",
+        freshPendingPaidUsdc: "2876550",
+        freshHasPendingPayment: true,
+        freshPayableRemainingUsdc: "0",
+      })
+    ).toEqual({
+      ok: false,
+      kind: "pending_confirmation",
+      status: "PARTIALLY_PAID",
+      freshRemainingUsdc: 2_876_550n,
+      freshPayableRemainingUsdc: 0n,
+    });
+
+    expect(
+      evaluatePreSubmitFreshness({
         selectedMicro: 3_000_000n,
         freshStatus: "PARTIALLY_PAID",
         freshRemainingUsdc: "5000000",
@@ -272,15 +296,41 @@ describe("Partial-payment completion, freshness, and polling transitions", () =>
     ).toEqual({
       ok: true,
       freshRemainingUsdc: 5_000_000n,
+      freshPayableRemainingUsdc: 5_000_000n,
       freshPaidAmountUsdc: 5_000_000n,
     });
   });
 
-  it("evaluates report and poll transitions without premature completion on second partial tx", () => {
+  it("evaluates report and poll transitions without premature completion on second partial tx or unconfirmed tx", () => {
+    // INV-0008: invoice is PARTIALLY_PAID (3.12345 paid), third tx (2.87655) only has 1/3 confs
+    expect(
+      evaluateReportConfirmation({
+        reportStatus: "PARTIALLY_PAID",
+        freshRemainingUsdc: 2_876_550n,
+        txConfirmed: false,
+        freshPaidAmountUsdc: 3_123_450n,
+        baselinePaidUsdc: 3_123_450n,
+      })
+    ).toEqual({ outcome: "pending" });
+
+    // Even if status returned is PAID while this specific tx is unconfirmed, stay pending
+    expect(
+      evaluateReportConfirmation({
+        reportStatus: "PAID",
+        freshRemainingUsdc: 0n,
+        txConfirmed: false,
+        freshPaidAmountUsdc: 6_000_000n,
+        baselinePaidUsdc: 3_123_450n,
+      })
+    ).toEqual({ outcome: "pending" });
+
     expect(
       evaluateReportConfirmation({
         reportStatus: "PARTIALLY_PAID",
         freshRemainingUsdc: 4_000_000n,
+        txConfirmed: true,
+        freshPaidAmountUsdc: 6_000_000n,
+        baselinePaidUsdc: 3_000_000n,
       })
     ).toEqual({ outcome: "paid_partial", remainingUsdc: 4_000_000n });
 
@@ -288,6 +338,9 @@ describe("Partial-payment completion, freshness, and polling transitions", () =>
       evaluateReportConfirmation({
         reportStatus: "PAID",
         freshRemainingUsdc: 0n,
+        txConfirmed: true,
+        freshPaidAmountUsdc: 10_000_000n,
+        baselinePaidUsdc: 6_000_000n,
       })
     ).toEqual({ outcome: "paid_full" });
 
@@ -301,13 +354,25 @@ describe("Partial-payment completion, freshness, and polling transitions", () =>
       })
     ).toEqual({ outcome: "pending" });
 
-    // Once new payment lands and paidAmountUsdc exceeds baseline -> paid_partial
+    // Server reports another pending unconfirmed payment -> stay pending
     expect(
       evaluatePollInvoiceConfirmation({
         status: "PARTIALLY_PAID",
         remainingUsdc: 3_000_000n,
         paidAmountUsdc: 7_000_000n,
         baselinePaidUsdc: 4_000_000n,
+        hasPendingPayment: true,
+      })
+    ).toEqual({ outcome: "pending" });
+
+    // Once new payment lands and paidAmountUsdc exceeds baseline with no pending -> paid_partial
+    expect(
+      evaluatePollInvoiceConfirmation({
+        status: "PARTIALLY_PAID",
+        remainingUsdc: 3_000_000n,
+        paidAmountUsdc: 7_000_000n,
+        baselinePaidUsdc: 4_000_000n,
+        hasPendingPayment: false,
       })
     ).toEqual({ outcome: "paid_partial", remainingUsdc: 3_000_000n });
   });
@@ -513,5 +578,135 @@ describe("PayInvoiceClient view-model derivation & exact-amount flow", () => {
     expect(html).toContain("6.00 USDC");
     expect(html).toContain("Status: Partially paid");
     expect(html).not.toContain("Status: PARTIALLY_PAID");
+  });
+
+  it("separates pending confirmation events from Total Paid and renders Overpaid notice when overpaid", async () => {
+    const events = [
+      {
+        txHash: "0x" + "11".repeat(32),
+        payerAddress: "0x3333333333333333333333333333333333333333",
+        amountUsdc: 2_123_450n,
+        blockNumber: 100n,
+        confirmedAt: new Date("2026-12-01T01:00:00.000Z"),
+      },
+      {
+        txHash: "0x" + "22".repeat(32),
+        payerAddress: "0x3333333333333333333333333333333333333333",
+        amountUsdc: 1_000_000n,
+        blockNumber: 105n,
+        confirmedAt: new Date("2026-12-02T01:00:00.000Z"),
+      },
+      {
+        txHash: "0x" + "33".repeat(32),
+        payerAddress: "0x3333333333333333333333333333333333333333",
+        amountUsdc: 2_876_550n,
+        blockNumber: 110n,
+        confirmedAt: new Date("2026-12-02T02:00:00.000Z"),
+      },
+    ];
+
+    const partitioned = partitionReceiptPaymentEvents(events, 3_123_450n);
+    expect(partitioned.confirmedEvents).toHaveLength(2);
+    expect(partitioned.confirmedTotalUsdc).toBe(3_123_450n);
+    expect(partitioned.pendingEvents).toHaveLength(1);
+    expect(partitioned.pendingTotalUsdc).toBe(2_876_550n);
+
+    const fields = buildReceiptPdfEventFields(events, 3_123_450n);
+    const pendingHtml = await buildReceiptHtml({
+      invoiceNumber: "INV-0008",
+      receiptNumber: "REC-0008",
+      publicId: "raseed_inv_0008",
+      title: "INV-0008 Partial",
+      merchantDisplayName: "Merchant",
+      merchantWallet: "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
+      totalInvoiceAmountUsdc: 6_000_000n,
+      totalPaidAmountUsdc: fields.confirmedTotalUsdc,
+      status: "PARTIALLY_PAID",
+      createdAt: new Date("2026-12-01T00:00:00.000Z"),
+      paymentEvents: fields.paymentEvents,
+      pendingPaymentEvents: fields.pendingPaymentEvents,
+    });
+
+    expect(pendingHtml).toContain("3.12345 USDC");
+    expect(pendingHtml).toContain("PENDING CONFIRMATION");
+    expect(pendingHtml).toContain("Pending confirmation");
+    expect(pendingHtml).toContain("excluded from Total Paid");
+    expect(pendingHtml).toContain("+2.87655 USDC");
+    expect(pendingHtml).not.toContain("6.00 USDC USDC");
+
+    // Once all 4 transactions confirm (total 8.87655 on a 6.00 invoice)
+    const overpaidHtml = await buildReceiptHtml({
+      invoiceNumber: "INV-0008",
+      receiptNumber: "REC-0008",
+      publicId: "raseed_inv_0008",
+      title: "INV-0008 Overpaid",
+      merchantDisplayName: "Merchant",
+      merchantWallet: "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
+      totalInvoiceAmountUsdc: 6_000_000n,
+      totalPaidAmountUsdc: 8_876_550n,
+      status: "PAID",
+      createdAt: new Date("2026-12-01T00:00:00.000Z"),
+      paymentEvents: [
+        ...events,
+        {
+          txHash: "0x" + "44".repeat(32),
+          payerAddress: "0x3333333333333333333333333333333333333333",
+          amountUsdc: 2_876_550n,
+          blockNumber: 112n,
+          confirmedAt: new Date("2026-12-02T03:00:00.000Z"),
+        },
+      ],
+    });
+
+    expect(overpaidHtml).toContain("8.87655 USDC");
+    expect(overpaidHtml).toContain("Overpaid by 2.87655 USDC");
+    expect(overpaidHtml).not.toContain("PENDING CONFIRMATION");
+  });
+
+  it("computes pendingPaidUsdc, payableRemainingUsdc, plain CSV amounts, and guards manual pending clear", () => {
+    const publicAmounts = computePayPublicAmounts({
+      amountUsdc: 6_000_000n,
+      paidAmountUsdc: 3_123_450n,
+      nonInvalidatedEventsSum: 6_000_000n,
+    });
+    expect(publicAmounts).toEqual({
+      remainingUsdc: 2_876_550n,
+      pendingPaidUsdc: 2_876_550n,
+      hasPendingPayment: true,
+      payableRemainingUsdc: 0n,
+      overpaidUsdc: 0n,
+    });
+
+    const vmPending = derivePayViewModel({
+      status: "PARTIALLY_PAID",
+      amountUsdc: 6_000_000n,
+      paidAmountUsdc: 3_123_450n,
+      remainingUsdc: publicAmounts.remainingUsdc,
+      payableRemainingUsdc: publicAmounts.payableRemainingUsdc,
+      hasPendingPayment: publicAmounts.hasPendingPayment,
+      pendingPaidUsdc: publicAmounts.pendingPaidUsdc,
+      payAmountInput: "2.87655",
+      paymentStep: "idle",
+      pendingTxHash: null,
+      isCheckingFreshness: false,
+      isConnected: true,
+      isWrongChain: false,
+      usdcBalanceRaw: 100_000_000n,
+      allowanceRaw: 100_000_000n,
+    });
+    expect(vmPending.isAmountLocked).toBe(true);
+    expect(vmPending.isWaitingConfirmation).toBe(true);
+    expect(vmPending.canDownloadReceipt).toBe(false);
+
+    expect(evaluatePendingTxClearEligibility({ state: "receipt_success" }).allowClear).toBe(false);
+    expect(evaluatePendingTxClearEligibility({ state: "pending_in_mempool" }).allowClear).toBe(false);
+    expect(evaluatePendingTxClearEligibility({ state: "rpc_error" }).allowClear).toBe(false);
+    expect(evaluatePendingTxClearEligibility({ state: "receipt_reverted" }).allowClear).toBe(true);
+    expect(evaluatePendingTxClearEligibility({ state: "not_found" }).allowClear).toBe(true);
+
+    expect(formatMicroUsdcPlain(1_234_500_000n)).toBe("1234.50");
+    expect(formatMicroUsdcPlain(2_123_450_000n)).toBe("2123.45");
+    expect(formatMicroUsdcPlain(2_123_450n)).toBe("2.12345");
+    expect(formatMicroUsdc(1_234_500_000n)).toBe("1,234.50");
   });
 });
